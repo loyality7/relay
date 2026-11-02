@@ -7,8 +7,4 @@ data for each other, and work equally with or without internet.
 
 Messaging (text, photos, video) is the first application on top of the network.
 
-- Plan: [plan/plan.md](plan/plan.md)
-- V1 checklist: [plan/v1.md](plan/v1.md)
-- Superseded drafts: [archive/](archive/)
-
 Status: Phase 0 (technical foundation).
