@@ -5,7 +5,7 @@
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Largest frame accepted from or sent to a peer (envelope limit, plan §6.9).
+/// Largest frame accepted from or sent to a peer (envelope limit, plan §6.10).
 pub const MAX_FRAME: usize = 128 * 1024;
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {

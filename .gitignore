@@ -14,3 +14,4 @@ local.properties
 # Private planning docs (local only)
 /archive/
 /plan/
+/log/
