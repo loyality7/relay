@@ -19,6 +19,15 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 | 2026-11-03 | Phone hotspot (Poco F5 hosts) | PC → Poco F5 | ✓ | 13.07 / 13.00 / 10.35 MB/s | 6 ms ping | No router. Phone kept its own Wi-Fi client link at the same time (STA + AP) |
 | 2026-11-03 | Phone hotspot (Poco F5 hosts) | Poco F5 → PC | ✓ | 9.53 / 9.45 / 8.72 MB/s | — | Windows Firewall must allow `relay.exe` inbound |
 | 2026-11-03 | Bluetooth Classic RFCOMM, **unpaired** (insecure) | PC → Poco F5 | ✓ | 1 MiB: 0.01 MB/s (~10.6 KB/s); 5 MiB run dropped mid-transfer | ~3.5 s connect incl. SDP | No pairing, no prompt on either side. Measured while phone ran hotspot + Wi-Fi client and PC was on that hotspot (2.4 GHz coexistence suspected). Stale connection after a killed client gave `WSAEADDRINUSE` until the app restarted |
+| 2026-11-03 | Bluetooth Classic RFCOMM, **unpaired** (insecure) | PC → Poco F5 | ✓ | 1 MiB: 0.10 MB/s (~98 KB/s); 5 MiB: 61.1 s / 59.7 s (~86–88 KB/s), no drops | — | Phone hotspot off, PC on home Wi-Fi. **~9× faster than with hotspot on: Wi-Fi/Bluetooth coexistence confirmed** as the cause of the slow run |
+| 2026-11-03 | Bluetooth Classic RFCOMM, **paired** | PC → Poco F5 | ✓ | 1 MiB: 0.08 MB/s (~83 KB/s); 5 MiB: 59.6 s / 56.6 s (~88–93 KB/s), no drops | — | Same setup as unpaired run. **Pairing gives no meaningful speed or stability gain.** Side effect: Windows also attached phone audio profiles (A2DP sink, Hands-Free, AVRCP) |
+
+### Bluetooth Classic conclusions
+
+- Unpaired and paired perform the same (~85–95 KB/s). Pairing stays optional and is never required.
+- Pairing pulls in unrelated OS profiles (audio, calls), another reason not to depend on it.
+- Running Wi-Fi hotspot / heavy 2.4 GHz traffic at the same time cuts Bluetooth throughput ~9× and causes drops. Link selection must treat Bluetooth as light-traffic-only while a Wi-Fi bulk transfer is active.
+- Practical capacity: text instant, 1 MB photo ~11 s, video impractical. Bluetooth Classic = phone↔PC control/text link; bulk goes over Wi-Fi.
 
 ## Platform notes
 
