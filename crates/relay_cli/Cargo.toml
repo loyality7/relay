@@ -1,0 +1,12 @@
+[package]
+name = "relay_cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "relay"
+path = "src/main.rs"
+
+[dependencies]
+relay_core.workspace = true
+tokio.workspace = true

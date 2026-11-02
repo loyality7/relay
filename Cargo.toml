@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+relay_core = { path = "crates/relay_core" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
