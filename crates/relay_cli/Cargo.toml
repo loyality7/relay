@@ -10,3 +10,6 @@ path = "src/main.rs"
 [dependencies]
 relay_core.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Devices_Bluetooth", "Win32_Networking_WinSock"] }

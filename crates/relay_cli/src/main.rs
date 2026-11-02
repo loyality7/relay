@@ -1,9 +1,17 @@
-//! Headless Relay node for testing. Phase 0: plain TCP, no encryption yet.
+//! Headless Relay node for testing. Phase 0: plain TCP / Bluetooth, no encryption yet.
+
+#[cfg(windows)]
+mod bt_windows;
 
 use relay_core::frame::{MAX_FRAME, read_frame, write_frame};
 use std::io;
 use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Any duplex byte stream the framing can run over.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -15,9 +23,9 @@ async fn main() -> io::Result<()> {
         .as_slice()
     {
         ["listen", addr] => listen(addr).await,
-        ["send", addr, msg] => send(addr, msg).await,
+        ["send", addr, msg] => send(dial(addr).await?, msg).await,
         ["bench", addr, mib] => match mib.parse() {
-            Ok(mib) => bench(addr, mib).await,
+            Ok(mib) => bench(dial(addr).await?, mib).await,
             Err(_) => usage(),
         },
         _ => usage(),
@@ -26,9 +34,31 @@ async fn main() -> io::Result<()> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: relay listen <ip:port> | relay send <ip:port> <message> | relay bench <ip:port> <MiB>"
+        "usage: relay listen <ip:port>\n       \
+         relay send <target> <message>\n       \
+         relay bench <target> <MiB>\n\
+         target: <ip:port> or bt:<AA:BB:CC:DD:EE:FF> (Windows, paired device)"
     );
     std::process::exit(2);
+}
+
+async fn dial(target: &str) -> io::Result<Box<dyn Stream>> {
+    if let Some(bt) = target.strip_prefix("bt:") {
+        #[cfg(windows)]
+        {
+            let addr = bt_windows::parse_addr(bt).unwrap_or_else(|| usage());
+            return Ok(Box::new(bt_windows::connect_rfcomm(addr)?));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bt;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Bluetooth dialing is Windows-only for now",
+            ));
+        }
+    }
+    Ok(Box::new(TcpStream::connect(target).await?))
 }
 
 async fn listen(addr: &str) -> io::Result<()> {
@@ -60,8 +90,7 @@ async fn listen(addr: &str) -> io::Result<()> {
     }
 }
 
-async fn send(addr: &str, msg: &str) -> io::Result<()> {
-    let mut stream = TcpStream::connect(addr).await?;
+async fn send(mut stream: Box<dyn Stream>, msg: &str) -> io::Result<()> {
     write_frame(&mut stream, msg.as_bytes()).await?;
     // Wait for the receiver's ack before closing. Tunnels like adb forward
     // drop in-flight data on half-close, so EOF alone is not proof of delivery.
@@ -72,8 +101,8 @@ async fn send(addr: &str, msg: &str) -> io::Result<()> {
 }
 
 /// Sends `mib` MiB as max-size frames, pipelined, and times until the last ack.
-async fn bench(addr: &str, mib: usize) -> io::Result<()> {
-    let (mut rx, mut tx) = TcpStream::connect(addr).await?.into_split();
+async fn bench(stream: Box<dyn Stream>, mib: usize) -> io::Result<()> {
+    let (mut rx, mut tx) = tokio::io::split(stream);
     let frames = mib * 1024 * 1024 / MAX_FRAME;
     let start = Instant::now();
     let writer = tokio::spawn(async move {
