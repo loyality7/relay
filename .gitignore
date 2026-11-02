@@ -1,0 +1,16 @@
+/target/
+**/target/
+.dart_tool/
+build/
+.flutter-plugins*
+*.iml
+.idea/
+.vscode/
+local.properties
+*.keystore
+*.jks
+.env
+
+# Private planning docs (local only)
+/archive/
+/plan/
