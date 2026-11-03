@@ -1,7 +1,10 @@
-//! Headless Relay node for testing. Phase 0: plain TCP / Bluetooth, no encryption yet.
+//! Headless Relay node: identity, contacts, encrypted messages and
+//! store-and-forward sync over TCP or Bluetooth. Also keeps the raw Phase 0
+//! spike commands (listen/send/bench) for link measurements.
 
 #[cfg(windows)]
 mod bt_windows;
+mod node_cmd;
 
 use relay_core::frame::{MAX_FRAME, read_frame, write_frame};
 use std::io;
@@ -10,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Any duplex byte stream the framing can run over.
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
 
 #[tokio::main]
@@ -28,13 +31,26 @@ async fn main() -> io::Result<()> {
             Ok(mib) => bench(dial(addr).await?, mib).await,
             Err(_) => usage(),
         },
-        _ => usage(),
+        rest => match node_cmd::run(rest).await {
+            Some(r) => r.map_err(io::Error::other),
+            None => usage(),
+        },
     }
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: relay listen <ip:port>\n       \
+        "usage: relay id                       show peer ID and contact string\n       \
+         relay add <contact> <label>      add a contact (string from `relay id`)\n       \
+         relay contacts\n       \
+         relay block <label>\n       \
+         relay msg <label> <text>         queue an end-to-end encrypted message\n       \
+         relay inbox <label>              show the conversation\n       \
+         relay serve <ip:port>            accept peers and sync (carrier/receiver)\n       \
+         relay sync <target>              dial a peer and sync\n\
+         data dir: $RELAY_HOME (default ./relay-data)\n\
+         \n\
+         spike: relay listen <ip:port>\n       \
          relay send <target> <message>\n       \
          relay bench <target> <MiB>\n\
          target: <ip:port> or bt:<AA:BB:CC:DD:EE:FF> (Windows, paired device)"
@@ -42,7 +58,7 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-async fn dial(target: &str) -> io::Result<Box<dyn Stream>> {
+pub(crate) async fn dial(target: &str) -> io::Result<Box<dyn Stream>> {
     if let Some(bt) = target.strip_prefix("bt:") {
         #[cfg(windows)]
         {

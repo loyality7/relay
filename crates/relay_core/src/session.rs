@@ -16,8 +16,10 @@ use crate::identity::{Bundle, Identity};
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const NOISE_MAX: usize = 65535;
 const TAG: usize = 16;
-/// Largest plaintext one `send` accepts (Noise message limit minus AEAD tag).
-pub const MAX_PAYLOAD: usize = NOISE_MAX - TAG;
+/// Plaintext per Noise message: limit minus AEAD tag minus the "more" byte.
+const PIECE: usize = NOISE_MAX - TAG - 1;
+/// Largest message one `send` accepts (fits a 128 KiB envelope plus framing).
+pub const MAX_MESSAGE: usize = 256 * 1024;
 
 pub struct Session<S> {
     stream: S,
@@ -105,30 +107,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         })
     }
 
+    /// Sends one message of up to [`MAX_MESSAGE`] bytes. Larger messages are
+    /// split across Noise messages; each piece starts with a "more follows" byte.
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_PAYLOAD {
+        if payload.len() > MAX_MESSAGE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "payload too large",
             ));
         }
-        let mut buf = vec![0; payload.len() + TAG];
-        let n = self.noise.write_message(payload, &mut buf).map_err(bad)?;
+        let mut pieces = payload.chunks(PIECE).peekable();
+        if payload.is_empty() {
+            return self.send_piece(&[0]).await;
+        }
+        while let Some(p) = pieces.next() {
+            let more = pieces.peek().is_some() as u8;
+            self.send_piece(&[&[more], p].concat()).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_piece(&mut self, plain: &[u8]) -> io::Result<()> {
+        let mut buf = vec![0; plain.len() + TAG];
+        let n = self.noise.write_message(plain, &mut buf).map_err(bad)?;
         write_frame(&mut self.stream, &buf[..n]).await
     }
 
-    /// `Ok(None)` = peer closed cleanly.
+    /// `Ok(None)` = peer closed cleanly between messages.
     pub async fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let Some(msg) = read_frame(&mut self.stream).await? else {
-            return Ok(None);
-        };
-        if msg.len() > NOISE_MAX {
-            return Err(bad("message too large"));
+        let mut out = Vec::new();
+        loop {
+            let Some(msg) = read_frame(&mut self.stream).await? else {
+                return if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            };
+            if msg.len() > NOISE_MAX {
+                return Err(bad("message too large"));
+            }
+            let mut buf = vec![0; msg.len()];
+            let n = self.noise.read_message(&msg, &mut buf).map_err(bad)?;
+            let (&more, body) = buf[..n].split_first().ok_or_else(|| bad("empty piece"))?;
+            if out.len() + body.len() > MAX_MESSAGE {
+                return Err(bad("message too large"));
+            }
+            out.extend_from_slice(body);
+            match more {
+                0 => return Ok(Some(out)),
+                1 => {}
+                _ => return Err(bad("bad piece flag")),
+            }
         }
-        let mut buf = vec![0; msg.len()];
-        let n = self.noise.read_message(&msg, &mut buf).map_err(bad)?;
-        buf.truncate(n);
-        Ok(Some(buf))
     }
 }
 
@@ -148,10 +179,14 @@ mod tests {
 
         sa.send(b"hello bob").await.unwrap();
         assert_eq!(sb.recv().await.unwrap().unwrap(), b"hello bob");
-        let big = vec![7u8; MAX_PAYLOAD];
-        sb.send(&big).await.unwrap();
-        assert_eq!(sa.recv().await.unwrap().unwrap(), big);
-        assert!(sa.send(&vec![0; MAX_PAYLOAD + 1]).await.is_err());
+        sa.send(b"").await.unwrap();
+        assert_eq!(sb.recv().await.unwrap().unwrap(), b"");
+        for len in [PIECE, PIECE + 1, MAX_MESSAGE] {
+            let big: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            sb.send(&big).await.unwrap();
+            assert_eq!(sa.recv().await.unwrap().unwrap(), big);
+        }
+        assert!(sa.send(&vec![0; MAX_MESSAGE + 1]).await.is_err());
     }
 
     #[tokio::test]

@@ -50,6 +50,10 @@ impl Identity {
         self.enc.to_bytes()
     }
 
+    pub(crate) fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        self.signing.sign(msg).to_bytes()
+    }
+
     pub fn bundle(&self) -> Bundle {
         let id = self.peer_id();
         let enc = PublicKey::from(&self.enc).to_bytes();
@@ -89,6 +93,32 @@ impl Bundle {
             .ok()?;
         Some(Self { id, enc, sig })
     }
+}
+
+/// Verifies an Ed25519 signature by `signer` (a peer ID). Inputs are untrusted.
+pub(crate) fn verify(signer: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let (Ok(key), Ok(sig)) = (<[u8; 32]>::try_from(signer), <[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    VerifyingKey::from_bytes(&key)
+        .and_then(|k| k.verify_strict(msg, &Signature::from_bytes(&sig)))
+        .is_ok()
+}
+
+/// Lowercase hex, for contact strings and display.
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn signed_bytes(id: &PeerId, enc: &[u8; 32]) -> Vec<u8> {

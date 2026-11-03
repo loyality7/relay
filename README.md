@@ -7,4 +7,4 @@ data for each other, and work equally with or without internet.
 
 Messaging (text, photos, video) is the first application on top of the network.
 
-Status: Phase 0 (technical foundation).
+Status: Phase 0/1 — core built (identity, Noise sessions, end-to-end encryption, store-and-forward, CLI node); link adapters and app integration next.

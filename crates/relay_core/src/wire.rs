@@ -1,0 +1,135 @@
+//! Protobuf wire types (plan §6.2, §6.3, §6.9). Hand-written prost structs, so
+//! no `protoc` is needed at build time. Field numbers are the wire contract:
+//! never reuse or renumber them.
+
+use prost::Message as _;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// One per session message: what peers exchange during sync.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Wire {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(oneof = "Kind", tags = "2, 3, 4, 5")]
+    pub kind: Option<Kind>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum Kind {
+    #[prost(message, tag = "2")]
+    Envelope(Envelope),
+    #[prost(message, tag = "3")]
+    Receipt(Receipt),
+    #[prost(message, tag = "4")]
+    Refused(Refused),
+    /// End of this side's turn.
+    #[prost(bool, tag = "5")]
+    Done(bool),
+}
+
+/// Network layer: the only thing carriers see (§6.3). Sender is inside `ciphertext`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Envelope {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub app_id: u32,
+    #[prost(bytes = "vec", tag = "4")]
+    pub destination: Vec<u8>,
+    /// Unix seconds, sender's clock.
+    #[prost(uint64, tag = "5")]
+    pub expires_at: u64,
+    /// Hand-offs left; not covered by HPKE AAD because carriers decrement it.
+    #[prost(uint32, tag = "6")]
+    pub hop_limit: u32,
+    /// HPKE encapsulated key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub enc: Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub ciphertext: Vec<u8>,
+}
+
+impl Envelope {
+    /// Header bytes bound into HPKE as associated data.
+    pub fn aad(&self) -> Vec<u8> {
+        Header {
+            version: self.version,
+            id: self.id.clone(),
+            app_id: self.app_id,
+            destination: self.destination.clone(),
+            expires_at: self.expires_at,
+        }
+        .encode_to_vec()
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Header {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    id: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    app_id: u32,
+    #[prost(bytes = "vec", tag = "4")]
+    destination: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    expires_at: u64,
+}
+
+/// Delivery receipt, signed by the envelope's destination. Anyone can verify
+/// it (destination ID is the Ed25519 key), so carriers delete their copy.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Receipt {
+    #[prost(bytes = "vec", tag = "1")]
+    pub envelope_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub destination: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub expires_at: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub signature: Vec<u8>,
+}
+
+/// Explicit refusal of an envelope (quota, not a contact, ...), never silent.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Refused {
+    #[prost(bytes = "vec", tag = "1")]
+    pub envelope_id: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+/// Application layer, inside the HPKE ciphertext (§6.2).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Message {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub sender: Vec<u8>,
+    /// Bound inside the signature so a message can't be re-sent to someone else.
+    #[prost(bytes = "vec", tag = "4")]
+    pub recipient: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    pub created_at: u64,
+    #[prost(uint32, tag = "6")]
+    pub app_id: u32,
+    #[prost(uint32, tag = "7")]
+    pub content_type: u32,
+    #[prost(bytes = "vec", tag = "8")]
+    pub body: Vec<u8>,
+}
+
+/// Encoded `Message` plus the sender's Ed25519 signature over it.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Signed {
+    #[prost(bytes = "vec", tag = "1")]
+    pub message: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub signature: Vec<u8>,
+}
