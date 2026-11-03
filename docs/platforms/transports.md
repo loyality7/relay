@@ -29,6 +29,7 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 | 2026-11-03 | Store-and-forward A → Poco F5 (carrier) → C; A and C (PC nodes) never online together | USB (`adb forward`) | ✓ C received and decrypted; phone stored ciphertext only; receipt returned to A (`delivered`). `relay` arm64 binary 3.9 MB |
 | 2026-11-04 | Same scenario, no router, no internet | Phone hotspot Wi-Fi (PC joined; phone 10.132.62.44) | ✓ Delivered + receipt. Full sync incl. Noise handshake ~0.5 s |
 | 2026-11-04 | Same scenario, no router, no internet, **no pairing** | Bluetooth Classic RFCOMM (insecure), PC dials phone; Kotlin adapter pipes socket to the phone node | ✓ Delivered + receipt. Sync incl. RFCOMM connect + Noise ~1.2 s, then ~0.4 s per sync. Script: `scripts/device-carrier-bt.sh` |
+| 2026-11-04 | **Relay app as full node** (Rust core inside the app via flutter_rust_bridge, no CLI on phone): alice → app (carrier) → carol; then app user → carol from the chat UI | Bluetooth Classic RFCOMM, unpaired | ✓ Both delivered; receipt returned to alice. Contacts added by hand in the app (HyperOS blocks adb input injection) |
 
 ### Bluetooth Classic conclusions
 

@@ -21,8 +21,7 @@ Message and media plaintext; identity private keys; contact lists; who talks to 
 - Metadata visible to carriers/observers: destination ID, size, timing, hand-off patterns.
 - No forward secrecy: a stolen X25519 key decrypts captured past messages.
 - Strangers can send messages directly to us (inbox spam); no rate limit yet.
-- Message bodies are stored unencrypted in the local SQLite DB until
-  storage-key encryption lands with platform secure storage (Phase 1, open).
+- (fixed 2026-11-04) Message bodies are encrypted at rest; key derived from the identity in secure storage.
 - The CLI keeps its identity key in a plain file (`identity.key`); apps must use Keystore / DPAPI.
 - BLE advert privacy (rotating codes, §6.8) not implemented yet.
 - No independent security review yet.
