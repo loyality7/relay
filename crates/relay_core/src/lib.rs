@@ -5,6 +5,7 @@
 //! encryption) → [`node`] (storage, store-and-forward, sync) → apps
 //! ([`messaging`]).
 
+pub mod atrest;
 pub mod frame;
 pub mod identity;
 pub mod node;

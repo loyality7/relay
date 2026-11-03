@@ -221,6 +221,11 @@ async fn queue_survives_restart() {
             .unwrap();
         s
     };
+    // Bodies are encrypted at rest: plaintext never hits the DB files.
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(f.unwrap().path()).unwrap();
+        assert!(!bytes.windows(13).any(|w| w == b"after restart"));
+    }
     let a = Node::open(db, Identity::from_secret_bytes(&secret)).unwrap();
     assert_eq!(sync(&a, &c, T0 + 5).await.1.delivered, 1);
     assert_eq!(texts(&a, &c.peer_id())[0].1, "delivered");

@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::Error;
+use crate::atrest::StorageKey;
 use crate::identity::{Bundle, Identity, PeerId};
 use crate::seal::{open, random_id, receipt, receipt_valid, seal};
 use crate::session::Session;
@@ -114,6 +115,7 @@ const MAX_ITEMS_PER_TURN: usize = 10_000;
 pub struct Node {
     me: Identity,
     db: Connection,
+    key: StorageKey,
     pub limits: Limits,
 }
 
@@ -130,6 +132,7 @@ impl Node {
     /// `path` is a SQLite file, or ":memory:" for tests.
     pub fn open(path: &str, me: Identity) -> Result<Self, Error> {
         Ok(Self {
+            key: StorageKey::derive(&me),
             me,
             db: store::open(path)?,
             limits: Limits::default(),
@@ -302,7 +305,7 @@ impl Node {
         tx.execute(
             "INSERT INTO messages (id, peer, outgoing, app_id, content_type, body, created_at, received_at, envelope_id, status)
              VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, NULL, ?7, 'queued')",
-            params![id, &to[..], app_id, content_type, body, now, env.id],
+            params![id, &to[..], app_id, content_type, self.key.seal(&id, body), now, env.id],
         )?;
         tx.commit()?;
         Ok(id)
@@ -326,7 +329,11 @@ impl Node {
                 status: r.get(7)?,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut out: Vec<StoredMessage> = rows.collect::<Result<_, _>>()?;
+        for m in &mut out {
+            m.body = self.key.open(&m.id, &m.body)?;
+        }
+        Ok(out)
     }
 
     /// Bytes we have carried for `peer` in total (resource counter, plan §1.4).
@@ -591,7 +598,7 @@ impl Node {
                 tx.execute(
                     "INSERT OR IGNORE INTO messages (id, peer, outgoing, app_id, content_type, body, created_at, received_at, envelope_id, status)
                      VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, 'received')",
-                    params![msg.id, &sender[..], msg.app_id, msg.content_type, msg.body, msg.created_at, now, env.id],
+                    params![msg.id, &sender[..], msg.app_id, msg.content_type, self.key.seal(&msg.id, &msg.body), msg.created_at, now, env.id],
                 )
                 ?;
                 stats.delivered += 1;
