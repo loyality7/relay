@@ -27,6 +27,7 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 | Date | Test | Link | Result |
 |---|---|---|---|
 | 2026-11-03 | Store-and-forward A → Poco F5 (carrier) → C; A and C (PC nodes) never online together | USB (`adb forward`) | ✓ C received and decrypted; phone stored ciphertext only; receipt returned to A (`delivered`). `relay` arm64 binary 3.9 MB |
+| 2026-11-04 | Same scenario, no router, no internet | Phone hotspot Wi-Fi (PC joined; phone 10.132.62.44) | ✓ Delivered + receipt. Full sync incl. Noise handshake ~0.5 s |
 
 ### Bluetooth Classic conclusions
 
