@@ -8,18 +8,25 @@ import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
+import java.io.IOException
+import java.net.Socket
 import java.util.UUID
 import kotlin.concurrent.thread
 
 /**
- * Phase 0 spike: Bluetooth Classic RFCOMM server speaking relay_core framing
- * (4-byte big-endian length + payload), replying "ok" to every frame.
- * Moves into the Rust core's transport layer once the bridge exists.
+ * Bluetooth Classic RFCOMM link adapter. Each accepted socket is piped, byte
+ * for byte, to the local Relay node at 127.0.0.1:[NODE_PORT], so the core's
+ * Noise session runs over Bluetooth unchanged. The adapter never reads or
+ * decrypts content. With no node listening it falls back to the Phase 0 bench
+ * mode (framing + "ok" ack per frame).
+ * ponytail: localhost hop until flutter_rust_bridge hands streams to the
+ * in-app core directly.
  */
 object RfcommSpike {
     val SERVICE_UUID: UUID = UUID.fromString("8f1d5a52-6c3e-4b7a-9d2f-1e4c7b9a0d63")
     private const val MAX_FRAME = 128 * 1024 // must match relay_core::frame::MAX_FRAME
     private const val TAG = "RelayRfcomm"
+    const val NODE_PORT = 47001
 
     @SuppressLint("MissingPermission") // caller checks BLUETOOTH_CONNECT
     fun serve(adapter: BluetoothAdapter) {
@@ -34,7 +41,31 @@ object RfcommSpike {
     }
 
     @SuppressLint("MissingPermission")
-    private fun handle(socket: BluetoothSocket) = socket.use {
+    private fun handle(socket: BluetoothSocket) {
+        val node = try {
+            Socket("127.0.0.1", NODE_PORT)
+        } catch (e: IOException) {
+            null
+        }
+        if (node == null) {
+            bench(socket)
+            return
+        }
+        val peer = socket.remoteDevice.address
+        Log.i(TAG, "$peer: bridged to local node")
+        // Closing either side ends both copy loops.
+        val closeBoth = { runCatching { socket.close() }; runCatching { node.close() } }
+        thread(name = "rfcomm-up") {
+            runCatching { socket.inputStream.copyTo(node.outputStream) }
+            closeBoth()
+        }
+        runCatching { node.inputStream.copyTo(socket.outputStream) }
+        closeBoth()
+        Log.i(TAG, "$peer: closed")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun bench(socket: BluetoothSocket) = socket.use {
         val peer = it.remoteDevice.address
         Log.i(TAG, "connected: $peer")
         val input = DataInputStream(BufferedInputStream(it.inputStream))
