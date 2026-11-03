@@ -22,6 +22,12 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 | 2026-11-03 | Bluetooth Classic RFCOMM, **unpaired** (insecure) | PC → Poco F5 | ✓ | 1 MiB: 0.10 MB/s (~98 KB/s); 5 MiB: 61.1 s / 59.7 s (~86–88 KB/s), no drops | — | Phone hotspot off, PC on home Wi-Fi. **~9× faster than with hotspot on: Wi-Fi/Bluetooth coexistence confirmed** as the cause of the slow run |
 | 2026-11-03 | Bluetooth Classic RFCOMM, **paired** | PC → Poco F5 | ✓ | 1 MiB: 0.08 MB/s (~83 KB/s); 5 MiB: 59.6 s / 56.6 s (~88–93 KB/s), no drops | — | Same setup as unpaired run. **Pairing gives no meaningful speed or stability gain.** Side effect: Windows also attached phone audio profiles (A2DP sink, Hands-Free, AVRCP) |
 
+## Relay node on device
+
+| Date | Test | Link | Result |
+|---|---|---|---|
+| 2026-11-03 | Store-and-forward A → Poco F5 (carrier) → C; A and C (PC nodes) never online together | USB (`adb forward`) | ✓ C received and decrypted; phone stored ciphertext only; receipt returned to A (`delivered`). `relay` arm64 binary 3.9 MB |
+
 ### Bluetooth Classic conclusions
 
 - Unpaired and paired perform the same (~85–95 KB/s). Pairing stays optional and is never required.
