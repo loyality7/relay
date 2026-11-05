@@ -3,9 +3,10 @@
 //! as devices, minus the radio.
 
 use relay_core::identity::{Identity, PeerId};
+use relay_core::link::Link;
 use relay_core::messaging::{APP_ID, TEXT};
 use relay_core::node::{Node, Status, SyncStats};
-use relay_core::session::Session;
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
 const T0: u64 = 1_800_000_000;
 
@@ -22,8 +23,8 @@ fn befriend(a: &Node, b: &Node) {
 async fn sync(a: &Node, b: &Node, now: u64) -> (SyncStats, SyncStats) {
     let (x, y) = tokio::io::duplex(1 << 20);
     let (sa, sb) = tokio::join!(
-        Session::initiate(x, a.identity()),
-        Session::respond(y, b.identity())
+        Link::open(x.compat(), a.identity(), b.peer_id()),
+        Link::open(y.compat(), b.identity(), a.peer_id())
     );
     let (mut sa, mut sb) = (sa.unwrap(), sb.unwrap());
     let (ra, rb) = tokio::join!(a.sync(&mut sa, true, now), b.sync(&mut sb, false, now));
@@ -164,8 +165,8 @@ async fn strangers_and_blocked_peers_are_refused() {
     b.set_status(&a.peer_id(), Status::Blocked).unwrap();
     let (x, y) = tokio::io::duplex(1 << 16);
     let (sa, sb) = tokio::join!(
-        Session::initiate(x, a.identity()),
-        Session::respond(y, b.identity())
+        Link::open(x.compat(), a.identity(), b.peer_id()),
+        Link::open(y.compat(), b.identity(), a.peer_id())
     );
     let mut sb = sb.unwrap();
     let res = b.sync(&mut sb, false, T0).await;

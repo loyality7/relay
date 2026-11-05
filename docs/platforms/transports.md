@@ -31,6 +31,15 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 | 2026-11-04 | Same scenario, no router, no internet, **no pairing** | Bluetooth Classic RFCOMM (insecure), PC dials phone; Kotlin adapter pipes socket to the phone node | ✓ Delivered + receipt. Sync incl. RFCOMM connect + Noise ~1.2 s, then ~0.4 s per sync. Script: `scripts/device-carrier-bt.sh` |
 | 2026-11-04 | **Relay app as full node** (Rust core inside the app via flutter_rust_bridge, no CLI on phone): alice → app (carrier) → carol; then app user → carol from the chat UI | Bluetooth Classic RFCOMM, unpaired | ✓ Both delivered; receipt returned to alice. Contacts added by hand in the app (HyperOS blocks adb input injection) |
 
+| 2026-11-05 | **Phone ↔ phone**, auto-discovery, no pairing, Wi-Fi off | BLE advert + L2CAP CoC (Poco F5 ↔ Redmi 22041219PI, Android 15/14) | ✓ Found each other, contacts auto-added, text both ways + receipts. Needed connectable advert and IPv4 loopback bridge |
+| 2026-11-05 | Phone ↔ phone, same home Wi-Fi | UDP beacons + TCP | ✓ Found and synced |
+| 2026-11-05 | Photo phone → phone | BLE L2CAP | ✓ Photo arrived complete and verified |
+| 2026-11-05 | Video phone → phone | BLE L2CAP | Partial: manifest arrived, chunks stalled (fixed-size rounds timed out); since changed to live sessions + BBR sizing, retest pending. Open bug: live sessions dropping on device |
+
+| 2026-11-06 | **libp2p stack** (TCP + Noise + Yamux + mDNS + ping) laptop ↔ Poco ↔ Redmi, same home Wi-Fi | Wi-Fi | ✓ All three discover each other by mDNS (after multicast-lock fix); laptop → Redmi text + 20 MB in ~3 s (~7 MB/s incl. handshake); laptop → Redmi via Poco carrier delivered with receipt |
+| 2026-11-06 | libp2p over **BLE L2CAP**, Redmi Wi-Fi off | Poco → Redmi (carrier hop) | ✓ Carried text delivered, receipt back to laptop. Earlier stall/corruption gone (libp2p Noise/Yamux + ping closing dead Wi-Fi link) |
+| 2026-11-06 | libp2p over **Bluetooth Classic RFCOMM**, unpaired | Laptop → Redmi, 2 MB file | ✓ Delivered in ~30 s (~70 KB/s, Classic speed) |
+
 ### Bluetooth Classic conclusions
 
 - Unpaired and paired perform the same (~85–95 KB/s). Pairing stays optional and is never required.
@@ -48,5 +57,5 @@ ack per frame, plain TCP, no encryption). MB/s = 10^6 bytes per second.
 
 ## Not yet tested
 
-BLE, Bluetooth Classic, Wi-Fi Direct, local-only hotspot (app API), Wi-Fi
-Aware (Poco F5 lacks it), LAN with isolation off, internet.
+Bluetooth Classic phone↔phone (not used, ADR-0008), Wi-Fi Direct (V1.0.1), local-only hotspot (app API), Wi-Fi
+Aware (neither phone has it), non-Xiaomi phone, internet / relays.

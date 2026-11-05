@@ -5,11 +5,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use relay_core::identity::Identity;
+use relay_core::link::Link;
 use relay_core::messaging::APP_ID;
 use relay_core::node::Node;
 use relay_core::object::CHUNK;
-use relay_core::session::Session;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
 const T0: u64 = 1_800_000_000;
 const MEDIA: u32 = 2;
@@ -77,8 +78,8 @@ async fn sync(a: &Node, c: &Node, cut: usize) -> (usize, bool) {
         left: cut,
     };
     let (sa, sc) = tokio::join!(
-        Session::initiate(x, a.identity()),
-        Session::respond(y, c.identity())
+        Link::open(x.compat(), a.identity(), c.peer_id()),
+        Link::open(y.compat(), c.identity(), a.peer_id())
     );
     let (mut sa, mut sc) = (sa.unwrap(), sc.unwrap());
     // A drops its end when its sync ends (as a real link does), so C sees EOF.
@@ -187,4 +188,64 @@ async fn oversized_object_is_refused_before_sending() {
     );
     assert!(r.is_err());
     assert!(a.messages(&c.peer_id()).unwrap().is_empty());
+}
+
+/// Live session: messages and media sent while connected arrive without
+/// reconnecting; when one side leaves, the other ends cleanly.
+#[tokio::test]
+async fn live_session_delivers_while_connected() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let (a, c) = pair();
+    let (x, y) = tokio::io::duplex(1 << 20);
+    let (sa, sc) = tokio::join!(
+        Link::open(x.compat(), a.identity(), c.peer_id()),
+        Link::open(y.compat(), c.identity(), a.peer_id())
+    );
+    let (mut sa, mut sc) = (sa.unwrap(), sc.unwrap());
+    let (wa, wc) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let clock = || T0;
+    let photo = file(CHUNK * 2 + 9);
+    let c_id = c.peer_id();
+
+    let a_side = async {
+        // Let the session go idle first, then send mid-session.
+        let run = a.sync_live(&mut sa, true, &clock, &wa);
+        let send = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            a.send(&c_id, APP_ID, 1, b"live hi", T0).unwrap();
+            a.send_object(
+                &c_id,
+                APP_ID,
+                MEDIA,
+                b"p.jpg",
+                &photo[..],
+                photo.len() as u64,
+                "image/jpeg",
+                T0,
+            )
+            .unwrap();
+            wa.notify_one();
+        };
+        tokio::select! {
+            r = run => panic!("live session ended early: {r:?}"),
+            _ = async { send.await; tokio::time::sleep(std::time::Duration::from_secs(6)).await } => {}
+        }
+        drop(sa); // A walks out of range
+    };
+    let (_, rc) = tokio::join!(a_side, c.sync_live(&mut sc, false, &clock, &wc));
+    rc.expect("peer leaving ends a live session cleanly");
+
+    let msgs = c.messages(&a.peer_id()).unwrap();
+    assert_eq!(msgs.len(), 2, "text + photo, once each");
+    assert_eq!(msgs[0].body, b"live hi");
+    assert!(
+        export(&c, &msgs[1].id) == photo,
+        "photo intact, every chunk verified"
+    );
+    let a_msgs = a.messages(&c.peer_id()).unwrap();
+    assert!(
+        a_msgs.iter().all(|m| m.status == "delivered"),
+        "receipts came back: {a_msgs:?}"
+    );
 }

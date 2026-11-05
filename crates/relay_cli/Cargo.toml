@@ -8,6 +8,7 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
+futures = "0.3"
 relay_core.workspace = true
 tokio.workspace = true
 

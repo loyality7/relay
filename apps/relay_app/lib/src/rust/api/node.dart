@@ -34,6 +34,22 @@ Future<void> sendText({required String peerId, required String text}) =>
 Future<List<MessageView>> messages({required String peerId}) =>
     RustLib.instance.api.crateApiNodeMessages(peerId: peerId);
 
+/// Encrypts a file and queues it to a contact; chunks move on later syncs.
+Future<void> sendFile({
+  required String peerId,
+  required String path,
+  required String mime,
+}) => RustLib.instance.api.crateApiNodeSendFile(
+  peerId: peerId,
+  path: path,
+  mime: mime,
+);
+
+/// Transfer state of a message's attachment. When complete, decrypts it
+/// once into `<data_dir>/media/` (verified; temp file + rename) and returns the path.
+Future<MediaView?> media({required String messageId}) =>
+    RustLib.instance.api.crateApiNodeMedia(messageId: messageId);
+
 /// Sync reports from both directions, for the UI.
 Stream<String> events() => RustLib.instance.api.crateApiNodeEvents();
 
@@ -48,7 +64,7 @@ Future<void> startServer({required int port}) =>
 
 /// Starts nearby discovery (UDP beacons on hotspot/LAN, see
 /// `relay_core::discovery`). Each new nearby node is added as an unverified
-/// contact and synced with; known ones are re-synced at most every 30 s.
+/// contact and synced with; known ones are re-synced at most every 5 s.
 Future<void> startDiscovery({required int syncPort}) =>
     RustLib.instance.api.crateApiNodeStartDiscovery(syncPort: syncPort);
 
@@ -57,7 +73,7 @@ Future<Uint8List> bleBeacon({required int psm}) =>
     RustLib.instance.api.crateApiNodeBleBeacon(psm: psm);
 
 /// Kotlin heard a BLE beacon: returns the PSM to dial, or None (not ours to
-/// dial, malformed, or same advert seen in the last 30 s).
+/// dial, malformed, or same advert seen in the last 5 s).
 Future<int?> bleShouldDial({required List<int> beacon}) =>
     RustLib.instance.api.crateApiNodeBleShouldDial(beacon: beacon);
 
@@ -85,13 +101,58 @@ class ContactView {
           status == other.status;
 }
 
+class MediaView {
+  final String name;
+  final String mime;
+  final BigInt size;
+
+  /// Data chunks held / needed (total 0 until the index arrives).
+  final int have;
+  final int total;
+
+  /// Decrypted file on disk once complete and verified; None before.
+  final String? path;
+
+  const MediaView({
+    required this.name,
+    required this.mime,
+    required this.size,
+    required this.have,
+    required this.total,
+    this.path,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^
+      mime.hashCode ^
+      size.hashCode ^
+      have.hashCode ^
+      total.hashCode ^
+      path.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MediaView &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          mime == other.mime &&
+          size == other.size &&
+          have == other.have &&
+          total == other.total &&
+          path == other.path;
+}
+
 class MessageView {
+  final String id;
   final bool outgoing;
   final String text;
   final String status;
   final BigInt createdAt;
 
   const MessageView({
+    required this.id,
     required this.outgoing,
     required this.text,
     required this.status,
@@ -100,13 +161,18 @@ class MessageView {
 
   @override
   int get hashCode =>
-      outgoing.hashCode ^ text.hashCode ^ status.hashCode ^ createdAt.hashCode;
+      id.hashCode ^
+      outgoing.hashCode ^
+      text.hashCode ^
+      status.hashCode ^
+      createdAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is MessageView &&
           runtimeType == other.runtimeType &&
+          id == other.id &&
           outgoing == other.outgoing &&
           text == other.text &&
           status == other.status &&

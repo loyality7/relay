@@ -24,3 +24,20 @@ behaviours for a problem we only need a secure byte pipe for.
   are adapter work (planned anyway, §6.8).
 - Transport security is hop-by-hop only; content is end-to-end sealed
   separately (ADR-0005).
+
+
+## Revision 2 (2026-11-06): libp2p is the network core
+
+Superseded the "own Noise session" decision. Rule adopted: **don't reinvent the wheel** (plan §1.2).
+- libp2p (rust-libp2p 0.57) now provides TCP, Noise, Yamux, mDNS discovery,
+  ping (dead-link detection) and protocol streams (`libp2p-stream`).
+  `relay_core::net` wraps it; `relay_core::link` frames messages with
+  libp2p's unsigned-varint codec and exchanges the signed key bundle.
+- Removed: `session.rs`, `frame.rs`, UDP beacons, Phase 0 spike commands.
+- Bluetooth (Android BLE L2CAP, Classic RFCOMM on Android and Windows) is
+  bridged to loopback TCP, so libp2p's own transport runs over the radio.
+- Relay identity key = libp2p PeerId, so libp2p Noise authenticates it.
+- Next on the same stack: Kademlia DHT, hole punching (DCUtR), circuit relay,
+  gossipsub, and Iroh QUIC (`libp2p-iroh`) for internet links.
+- Kept custom (no existing wheel): store-and-forward sync rules, sealed
+  envelopes, anonymity, BLE beacon/dial rule.

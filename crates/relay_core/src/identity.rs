@@ -42,6 +42,13 @@ impl Identity {
         b
     }
 
+    /// The same Ed25519 key as a libp2p keypair: libp2p's PeerId is this
+    /// node's Relay peer ID, so libp2p's Noise authenticates it.
+    pub fn libp2p_keypair(&self) -> libp2p::identity::Keypair {
+        libp2p::identity::Keypair::ed25519_from_bytes(self.signing.to_bytes())
+            .expect("32-byte Ed25519 secret is always valid")
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.signing.verifying_key().to_bytes()
     }

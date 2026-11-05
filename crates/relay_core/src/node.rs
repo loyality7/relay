@@ -5,23 +5,24 @@
 //! the body. Time is passed in (`now`, Unix seconds) because clocks are
 //! untrusted and tests need to move them; every expiry tolerates `skew`.
 //!
-//! Sync runs over an authenticated [`Session`] in alternating turns. Each turn
+//! Sync runs over an authenticated [`Link`] in alternating turns. Each turn
 //! sends every item the peer lacks, then `Done`. Items we sent are recorded as
 //! handed over once the peer's next turn arrives (proof it read ours). Sync
 //! ends after two empty turns in a row.
 
 use std::collections::HashSet;
 
+use futures::{AsyncRead, AsyncWrite};
 use prost::Message as _;
 use rusqlite::{Connection, OptionalExtension, params};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 
 use crate::Error;
 use crate::atrest::StorageKey;
 use crate::identity::{Bundle, Identity, PeerId};
+use crate::link::Link;
 use crate::object::{self, ChunkId, Chunks};
 use crate::seal::{open, random_id, receipt, receipt_valid, seal};
-use crate::session::Session;
 use crate::store;
 use crate::wire::{
     Chunk, Envelope, Kind, Manifest, Message, PROTOCOL_VERSION, Receipt, Refused, Want, Wire,
@@ -39,8 +40,6 @@ pub struct Limits {
     pub carry_total: u64,
     /// Clock skew tolerated between peers.
     pub skew: u64,
-    /// Object chunks requested (and served) per sync turn. 16 x 128 KiB = 2 MiB.
-    pub chunks_per_turn: usize,
 }
 
 impl Default for Limits {
@@ -54,7 +53,6 @@ impl Default for Limits {
             carry_per_peer: 200 << 20,
             carry_total: 2 << 30,
             skew: 24 * 3600,
-            chunks_per_turn: 16,
         }
     }
 }
@@ -112,6 +110,8 @@ pub struct SyncStats {
     pub chunks: usize,
     /// Chunks rejected: hash didn't match their ID.
     pub bad_chunks: usize,
+    /// Live sessions: why the link ended ("" = peer closed cleanly).
+    pub ended: String,
 }
 
 /// Transfer state of an object (photo, video, file) attached to a message.
@@ -129,6 +129,13 @@ pub struct ObjectInfo {
 const ENVELOPE: i64 = 0;
 const RECEIPT: i64 = 1;
 const MAX_TURNS: usize = 16;
+/// Chunk IDs per Want (fits one session message: ~34 B each, 256 KiB max).
+/// One Want covers ~900 MiB of media; the rest is asked after it arrives.
+const MAX_WANT: usize = 7000;
+/// Live sessions: longest wait between turns when both sides are idle.
+pub const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// Live sessions: silence this long means the link is dead.
+const LIVE_DEAD: std::time::Duration = std::time::Duration::from_secs(15);
 /// Items accepted from a peer in one turn; bounds memory and work per sync.
 const MAX_ITEMS_PER_TURN: usize = 10_000;
 
@@ -149,6 +156,8 @@ struct Turn {
     refused: HashSet<Vec<u8>>,
     /// Chunks we asked this peer for; only these are accepted.
     asked: HashSet<ChunkId>,
+    /// Chunk IDs the peer asked for; streamed from disk on our next turn.
+    serve: Vec<Vec<u8>>,
     stats: SyncStats,
 }
 
@@ -448,9 +457,9 @@ impl Node {
         object::export(&m, self, out)
     }
 
-    /// Chunk IDs still needed for incoming objects, at most `chunks_per_turn`,
-    /// skipping ones already asked this sync. Marks finished objects complete.
-    fn wants(&self, asked: &HashSet<ChunkId>) -> Result<Vec<ChunkId>, Error> {
+    /// Chunk IDs still needed for incoming objects, at most `limit`, skipping
+    /// ones already asked this sync. Marks finished objects complete.
+    fn wants(&self, asked: &HashSet<ChunkId>, limit: usize) -> Result<Vec<ChunkId>, Error> {
         let pending: Vec<Vec<u8>> = self
             .db
             .prepare("SELECT message_id FROM objects WHERE outgoing = 0 AND complete = 0")?
@@ -471,16 +480,31 @@ impl Node {
                         }
                     }
                     if missing.is_empty() {
-                        self.db.execute(
-                            "UPDATE objects SET complete = 1 WHERE message_id = ?1",
+                        // Whole file here: release the held receipt now.
+                        let tx = self.db.unchecked_transaction()?;
+                        let held: Option<Vec<u8>> = tx.query_row(
+                            "SELECT receipt FROM objects WHERE message_id = ?1",
+                            [&mid],
+                            |r| r.get(0),
+                        )?;
+                        if let Some(data) = held {
+                            let r = Receipt::decode(&data[..])?;
+                            tx.execute(
+                                "INSERT OR IGNORE INTO receipts (envelope_id, data, expires_at) VALUES (?1, ?2, ?3)",
+                                params![r.envelope_id, data, r.expires_at],
+                            )?;
+                        }
+                        tx.execute(
+                            "UPDATE objects SET complete = 1, receipt = NULL WHERE message_id = ?1",
                             [&mid],
                         )?;
+                        tx.commit()?;
                     }
                     missing
                 }
             };
             for id in missing {
-                if out.len() == self.limits.chunks_per_turn {
+                if out.len() == limit {
                     return Ok(out);
                 }
                 if !asked.contains(&id) {
@@ -565,26 +589,81 @@ impl Node {
     /// `initiator` must be true on exactly one side.
     pub async fn sync<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        s: &mut Session<S>,
+        s: &mut Link<S>,
         initiator: bool,
         now: u64,
+    ) -> Result<SyncStats, Error> {
+        self.run(s, initiator, &|| now, None).await
+    }
+
+    /// Live session for a peer in range: the same turns as [`Node::sync`],
+    /// but it never ends on its own. When both sides are idle, each turn waits
+    /// up to [`IDLE_TICK`] or until `wake` fires (new local message), so new
+    /// messages leave within about a second and media streams without
+    /// reconnecting. Ends when the peer closes the link (Ok) or on error.
+    /// Both sides must run live. `now` is read per turn.
+    pub async fn sync_live<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        s: &mut Link<S>,
+        initiator: bool,
+        now: &dyn Fn() -> u64,
+        wake: &Notify,
+    ) -> Result<SyncStats, Error> {
+        match self.run(s, initiator, now, Some(wake)).await {
+            // Link dropped (peer left range) mid-read or mid-write: normal end.
+            // Anything unconfirmed is still queued and goes on the next link.
+            Err(Error::Io(e)) => Ok(SyncStats {
+                ended: e.to_string(),
+                ..Default::default()
+            }),
+            r => r,
+        }
+    }
+
+    async fn run<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        s: &mut Link<S>,
+        initiator: bool,
+        clock: &dyn Fn() -> u64,
+        live: Option<&Notify>,
     ) -> Result<SyncStats, Error> {
         let peer = s.peer.id;
         if self.contact(&peer)?.map(|c| c.status) == Some(Status::Blocked) {
             return Err(Error::Invalid("peer is blocked"));
         }
-        self.purge(now)?;
+        self.purge(clock())?;
         let mut t = Turn::default();
         let mut my_turn = initiator;
         let mut empty_turns = 0;
-        for _ in 0..MAX_TURNS {
+        let mut turns = 0;
+        let mut idle_ticks = 0;
+        loop {
+            if live.is_none() && turns == MAX_TURNS {
+                break;
+            }
+            turns += 1;
+            let now = clock();
+            if my_turn && empty_turns >= 2 {
+                let Some(wake) = live else { break };
+                let woke = tokio::select! {
+                    _ = wake.notified() => true,
+                    _ = tokio::time::sleep(IDLE_TICK) => false,
+                };
+                idle_ticks += 1;
+                // Retry chunks a peer lacked: on new data, else every ~30 s.
+                if woke || idle_ticks % 30 == 0 {
+                    t.asked.clear();
+                }
+            }
             let n = if my_turn {
                 let mut items = std::mem::take(&mut t.replies);
+                // wants() first: it also marks finished objects complete and
+                // releases their held receipts, which outgoing() then sends.
+                let want = self.wants(&t.asked, MAX_WANT)?;
                 for (kind, id, item) in self.outgoing(&peer, &t.refused)? {
                     t.pending.push((kind, id));
                     items.push(item);
                 }
-                let want = self.wants(&t.asked)?;
                 if !want.is_empty() {
                     t.asked.extend(want.iter().copied());
                     let ids = want.iter().map(|id| id.to_vec()).collect();
@@ -593,16 +672,36 @@ impl Node {
                 for item in &items {
                     send(s, item.clone()).await?;
                 }
+                // Stream every chunk the peer asked for, back to back, read
+                // one at a time from disk (flat memory). Speed is set by the
+                // link's own flow control (TCP congestion control, L2CAP credits).
+                let mut streamed = 0;
+                for id in std::mem::take(&mut t.serve) {
+                    if let Some(data) = self.get(&id)? {
+                        send(s, Kind::Chunk(Chunk { id, data })).await?;
+                        streamed += 1;
+                    }
+                }
                 send(s, Kind::Done(true)).await?;
                 t.stats.sent += items.len();
-                items.len()
+                items.len() + streamed
             } else {
                 let mut n = 0;
                 loop {
-                    let raw = s
-                        .recv()
-                        .await?
-                        .ok_or(Error::Invalid("peer closed during sync"))?;
+                    let raw = match live {
+                        // Live: the peer speaks at least every IDLE_TICK, so
+                        // silence means the link died without closing.
+                        Some(_) => tokio::time::timeout(LIVE_DEAD, s.recv())
+                            .await
+                            .map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))??,
+                        None => s.recv().await?,
+                    };
+                    let Some(raw) = raw else {
+                        if live.is_some() {
+                            return Ok(t.stats); // peer left range: normal end
+                        }
+                        return Err(Error::Invalid("peer closed during sync"));
+                    };
                     let w = Wire::decode(&raw[..])?;
                     if w.version != PROTOCOL_VERSION {
                         return Err(Error::Invalid("unsupported protocol version"));
@@ -623,7 +722,8 @@ impl Node {
                 n
             };
             empty_turns = if n == 0 { empty_turns + 1 } else { 0 };
-            if empty_turns >= 2 {
+            // One-shot sync: both sides stop after the same two empty turns.
+            if live.is_none() && empty_turns >= 2 {
                 break;
             }
             my_turn = !my_turn;
@@ -723,14 +823,10 @@ impl Node {
                 t.stats.refused_by_peer += 1;
             }
             Kind::Want(w) => {
-                for id in w.ids.iter().take(self.limits.chunks_per_turn) {
-                    if let Some(data) = self.get(id)? {
-                        t.replies.push(Kind::Chunk(Chunk {
-                            id: id.clone(),
-                            data,
-                        }));
-                    }
-                }
+                // IDs only (32 B each); data is read from disk when streamed.
+                let room = MAX_WANT.saturating_sub(t.serve.len());
+                t.serve
+                    .extend(w.ids.into_iter().filter(|id| id.len() == 32).take(room));
             }
             Kind::Chunk(c) => {
                 let Ok(id) = ChunkId::try_from(&c.id[..]) else {
@@ -824,19 +920,22 @@ impl Node {
                     params![msg.id, &sender[..], msg.app_id, msg.content_type, self.key.seal(&msg.id, &msg.body), msg.created_at, now, env.id],
                 )
                 ?;
-                if let Some(m) = manifest {
+                if let Some(m) = &manifest {
+                    // "Delivered" must mean the whole file arrived and verified:
+                    // the receipt is held until the object completes (wants()).
                     tx.execute(
-                        "INSERT OR IGNORE INTO objects (message_id, manifest, outgoing, complete) VALUES (?1, ?2, 0, 0)",
-                        params![msg.id, self.key.seal(&msg.id, &m.encode_to_vec())],
+                        "INSERT OR IGNORE INTO objects (message_id, manifest, outgoing, complete, receipt) VALUES (?1, ?2, 0, 0, ?3)",
+                        params![msg.id, self.key.seal(&msg.id, &m.encode_to_vec()), r.encode_to_vec()],
                     )?;
                 }
                 stats.delivered += 1;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO receipts (envelope_id, data, expires_at) VALUES (?1, ?2, ?3)",
-                params![r.envelope_id, r.encode_to_vec(), r.expires_at],
-            )
-            ?;
+            if blocked || manifest.is_none() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO receipts (envelope_id, data, expires_at) VALUES (?1, ?2, ?3)",
+                    params![r.envelope_id, r.encode_to_vec(), r.expires_at],
+                )?;
+            }
             tx.commit()?;
             return Ok(Ok(()));
         }
@@ -947,10 +1046,7 @@ impl Chunks for Node {
     }
 }
 
-async fn send<S: AsyncRead + AsyncWrite + Unpin>(
-    s: &mut Session<S>,
-    kind: Kind,
-) -> Result<(), Error> {
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(s: &mut Link<S>, kind: Kind) -> Result<(), Error> {
     let w = Wire {
         version: PROTOCOL_VERSION,
         kind: Some(kind),

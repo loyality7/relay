@@ -1,18 +1,18 @@
 //! Relay core: the network SDK shared by the app and the CLI node.
 //!
-//! Layers, bottom up: [`frame`] (bytes on any link) → [`session`] (Noise,
-//! authenticated peers) → [`wire`] + [`seal`] (envelopes, end-to-end
+//! Layers, bottom up: [`net`] (libp2p: TCP/Noise/Yamux/mDNS) → [`link`]
+//! (framed messages + key bundles) → [`wire`] + [`seal`] (envelopes, end-to-end
 //! encryption) → [`node`] (storage, store-and-forward, sync) → apps
 //! ([`messaging`]).
 
 pub mod atrest;
 pub mod discovery;
-pub mod frame;
 pub mod identity;
+pub mod link;
+pub mod net;
 pub mod node;
 pub mod object;
 pub mod seal;
-pub mod session;
 pub mod store;
 pub mod wire;
 
@@ -20,6 +20,8 @@ pub mod wire;
 pub mod messaging {
     pub const APP_ID: u32 = 1;
     pub const TEXT: u32 = 1;
+    /// Photo, video or file: body = file name, object attached.
+    pub const MEDIA: u32 = 2;
 }
 
 #[derive(Debug)]

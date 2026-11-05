@@ -3,7 +3,11 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:io';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'src/rust/api/node.dart' as relay;
@@ -114,6 +118,7 @@ class _HomePageState extends State<HomePage> {
     try {
       final info = await startNode();
       _events = relay.events().listen((line) {
+        debugPrint('relay: $line'); // also to logcat for field debugging
         setState(() => _log.insert(0, line));
         _refresh();
       });
@@ -308,6 +313,33 @@ class _ChatPageState extends State<ChatPage> {
     if (mounted) setState(() => _messages = m);
   }
 
+  /// Pick a photo or video and send it encrypted; chunks move on next syncs.
+  Future<void> _sendMedia() async {
+    final f = await ImagePicker().pickMedia();
+    if (f == null) return;
+    try {
+      await relay.sendFile(
+        peerId: widget.contact.peerId,
+        path: f.path,
+        mime: f.mimeType ?? _mime(f.path),
+      );
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
+  }
+
+  static String _mime(String path) {
+    final p = path.toLowerCase();
+    if (p.endsWith('.mp4') || p.endsWith('.mov') || p.endsWith('.3gp')) return 'video/mp4';
+    if (p.endsWith('.png')) return 'image/png';
+    if (p.endsWith('.webp')) return 'image/webp';
+    return 'image/jpeg';
+  }
+
   Future<void> _send() async {
     final text = _text.text.trim();
     if (text.isEmpty) return;
@@ -352,7 +384,7 @@ class _ChatPageState extends State<ChatPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(m.text),
+                          MediaBubble(id: m.id, text: m.text),
                           if (m.outgoing)
                             Text(
                               m.status,
@@ -377,6 +409,8 @@ class _ChatPageState extends State<ChatPage> {
                       onSubmitted: (_) => _send(),
                     ),
                   ),
+                  IconButton(
+                      icon: const Icon(Icons.photo), onPressed: _sendMedia),
                   IconButton(icon: const Icon(Icons.send), onPressed: _send),
                 ],
               ),
@@ -384,6 +418,81 @@ class _ChatPageState extends State<ChatPage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Message body: plain text, or a photo/video with transfer progress.
+class MediaBubble extends StatefulWidget {
+  const MediaBubble({super.key, required this.id, required this.text});
+  final String id;
+  final String text;
+
+  @override
+  State<MediaBubble> createState() => _MediaBubbleState();
+}
+
+class _MediaBubbleState extends State<MediaBubble> {
+  relay.MediaView? _media;
+
+  @override
+  void initState() {
+    super.initState();
+    _check();
+  }
+
+  @override
+  void didUpdateWidget(MediaBubble old) {
+    super.didUpdateWidget(old);
+    if (_media?.path == null) _check(); // parent polls; refresh progress
+  }
+
+  Future<void> _check() async {
+    try {
+      final m = await relay.media(messageId: widget.id);
+      if (mounted) setState(() => _media = m);
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = _media;
+    if (m == null) return Text(widget.text);
+    final path = m.path;
+    // Tap opens the verified file in the phone's viewer / video player.
+    if (path != null && m.mime.startsWith('image/')) {
+      return GestureDetector(
+        onTap: () => OpenFilex.open(path, type: m.mime),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.file(File(path), width: 240, fit: BoxFit.cover),
+        ),
+      );
+    }
+    if (path != null) {
+      return TextButton.icon(
+        onPressed: () => OpenFilex.open(path, type: m.mime),
+        icon: Icon(m.mime.startsWith('video/') ? Icons.play_circle : Icons.insert_drive_file),
+        label: Text('${m.name} (${(m.size.toInt() / 1024).ceil()} KB)'),
+      );
+    }
+    final kb = (m.size.toInt() / 1024).ceil();
+    final state = path != null
+        ? 'saved: $path'
+        : m.total == 0
+            ? 'waiting for transfer'
+            : '${m.have}/${m.total} chunks';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('${m.name} ($kb KB)'),
+        if (path == null && m.total > 0)
+          SizedBox(
+            width: 200,
+            child: LinearProgressIndicator(value: m.have / m.total),
+          ),
+        Text(state, style: Theme.of(context).textTheme.labelSmall),
+      ],
     );
   }
 }

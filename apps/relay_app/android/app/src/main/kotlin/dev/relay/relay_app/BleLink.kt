@@ -19,7 +19,8 @@ import kotlin.concurrent.thread
  * BLE link adapter: radio access only, no decisions. Advertises the bytes the
  * core gives it, reports every beacon it hears, and opens L2CAP channels the
  * core asks for. Sockets are piped to the core like RFCOMM. Needs API 29+.
- * ponytail: scans at low latency while the app is open; battery duty cycling later.
+ * Balanced scan: low-latency scanning starves L2CAP transfers of radio time.
+ * ponytail: fixed scan mode while the app is open; battery duty cycling later.
  */
 @SuppressLint("MissingPermission") // MainActivity requests SCAN/ADVERTISE/CONNECT
 class BleLink(private val adapter: BluetoothAdapter) {
@@ -55,7 +56,7 @@ class BleLink(private val adapter: BluetoothAdapter) {
 
     fun scan(onBeacon: (addr: String, beacon: ByteArray) -> Unit) {
         val filter = ScanFilter.Builder().setServiceData(SERVICE, ByteArray(0)).build()
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
         adapter.bluetoothLeScanner.startScan(listOf(filter), settings, object : ScanCallback() {
             override fun onScanResult(type: Int, r: ScanResult) {
                 val beacon = r.scanRecord?.getServiceData(SERVICE) ?: return

@@ -57,6 +57,8 @@ const MIGRATIONS: &[&str] = &[
         outgoing   INTEGER NOT NULL,
         complete   INTEGER NOT NULL
     );",
+    // v3: receipt for an incoming object, held until every chunk arrived.
+    "ALTER TABLE objects ADD COLUMN receipt BLOB;",
 ];
 
 /// Opens (or creates) the database and runs pending migrations in one transaction.

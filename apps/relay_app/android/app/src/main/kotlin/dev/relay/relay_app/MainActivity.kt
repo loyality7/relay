@@ -12,6 +12,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
     private var rfcommStarted = false
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var ble: BleLink? = null
     private val bleReady = mutableListOf<() -> Unit>() // calls waiting on permission grant
 
@@ -20,9 +21,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Android drops Wi-Fi broadcast packets without this; the Rust core's
-        // discovery (UDP beacons) needs them. Held while the app runs.
-        getSystemService(android.net.wifi.WifiManager::class.java)
+        // Android drops Wi-Fi multicast (mDNS) without this lock. Kept in a
+        // field: an unreferenced lock is garbage-collected, which releases it.
+        multicastLock = getSystemService(android.net.wifi.WifiManager::class.java)
             .createMulticastLock("relay-discovery").apply { setReferenceCounted(false); acquire() }
         val perms = if (Build.VERSION.SDK_INT >= 31) arrayOf(
             Manifest.permission.BLUETOOTH_CONNECT,

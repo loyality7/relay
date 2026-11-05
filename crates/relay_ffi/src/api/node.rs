@@ -11,20 +11,43 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use relay_core::identity::{Bundle, Identity, PeerId, from_hex, to_hex};
-use relay_core::messaging::{APP_ID, TEXT};
+use relay_core::link::Link;
+use relay_core::messaging::{APP_ID, MEDIA, TEXT};
+use relay_core::net::{Event, Multiaddr, Net, Stream, relay_peer};
 use relay_core::node::{Node, SyncStats};
-use relay_core::session::Session;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 
 use crate::frb_generated::StreamSink;
 
 static NODE: Mutex<Option<Node>> = Mutex::new(None);
+/// Database path + identity secret: each sync session opens its own
+/// connection (SQLite WAL), so sessions with several peers run at once and
+/// never block the UI.
+static OPEN_ARGS: Mutex<Option<(String, [u8; 64])>> = Mutex::new(None);
+/// Peers with a running session: at most one per peer.
+static SESSIONS: Mutex<Option<std::collections::HashSet<PeerId>>> = Mutex::new(None);
+/// Wakes the live session when a local message is queued, so it leaves now.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Peers (first 4 ID bytes) with a live libp2p connection on any link.
+static CONNECTED: Mutex<Option<std::collections::HashSet<[u8; 4]>>> = Mutex::new(None);
+static NET: Mutex<Option<Net>> = Mutex::new(None);
+/// Peers with a session supervisor running (this side opens their streams).
+static SUPERVISED: Mutex<Option<std::collections::HashSet<PeerId>>> = Mutex::new(None);
+/// Current best link per peer, for logs ("Wi-Fi" / "Bluetooth").
+static VIA: Mutex<Option<std::collections::HashMap<PeerId, String>>> = Mutex::new(None);
 static EVENTS: Mutex<Option<StreamSink<String>>> = Mutex::new(None);
+/// Events emitted before the app attached its listener.
+static EARLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static RT: OnceLock<Runtime> = OnceLock::new();
 /// Nearby mode: peers met by discovery are added as unverified contacts.
 static AUTO_ADD: AtomicBool = AtomicBool::new(false);
-const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+/// App data directory; received media is exported under `media/`.
+static DATA_DIR: Mutex<String> = Mutex::new(String::new());
+/// A handshake that hasn't finished by now is a dead link.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a nearby peer is re-synced. A BLE sync costs ~1 s of radio time.
+/// ponytail: fixed poll; sync-on-send and battery-tiered intervals later.
+const RESYNC: Duration = Duration::from_secs(5);
 
 pub struct NodeInfo {
     pub peer_id: String,
@@ -39,6 +62,7 @@ pub struct ContactView {
 }
 
 pub struct MessageView {
+    pub id: String,
     pub outgoing: bool,
     pub text: String,
     pub status: String,
@@ -62,6 +86,7 @@ pub fn open_node(data_dir: String, secret_hex: String) -> Result<NodeInfo> {
         .and_then(|b| b.try_into().ok())
         .context("identity secret is corrupt")?;
     std::fs::create_dir_all(&data_dir)?;
+    *DATA_DIR.lock().unwrap() = data_dir.clone();
     let db = std::path::Path::new(&data_dir).join("relay.db");
     let node = Node::open(
         db.to_str().context("data dir is not UTF-8")?,
@@ -72,6 +97,7 @@ pub fn open_node(data_dir: String, secret_hex: String) -> Result<NodeInfo> {
         contact: to_hex(&node.identity().bundle().to_bytes()),
     };
     *NODE.lock().unwrap() = Some(node);
+    *OPEN_ARGS.lock().unwrap() = Some((db.to_str().unwrap().to_string(), secret));
     Ok(info)
 }
 
@@ -126,6 +152,7 @@ pub fn send_text(peer_id: String, text: String) -> Result<()> {
         .as_ref()
         .unwrap()
         .send(&peer(&peer_id)?, APP_ID, TEXT, text.as_bytes(), now())?;
+    WAKE.notify_one();
     Ok(())
 }
 
@@ -135,8 +162,9 @@ pub fn messages(peer_id: String) -> Result<Vec<MessageView>> {
         .unwrap()
         .messages(&peer(&peer_id)?)?
         .into_iter()
-        .filter(|m| m.app_id == APP_ID && m.content_type == TEXT)
+        .filter(|m| m.app_id == APP_ID && (m.content_type == TEXT || m.content_type == MEDIA))
         .map(|m| MessageView {
+            id: to_hex(&m.id),
             outgoing: m.outgoing,
             text: String::from_utf8_lossy(&m.body).into_owned(),
             status: m.status,
@@ -145,15 +173,100 @@ pub fn messages(peer_id: String) -> Result<Vec<MessageView>> {
         .collect())
 }
 
+pub struct MediaView {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Data chunks held / needed (total 0 until the index arrives).
+    pub have: u32,
+    pub total: u32,
+    /// Decrypted file on disk once complete and verified; None before.
+    pub path: Option<String>,
+}
+
+/// Encrypts a file and queues it to a contact; chunks move on later syncs.
+pub fn send_file(peer_id: String, path: String, mime: String) -> Result<()> {
+    let f = std::fs::File::open(&path).context("cannot open file")?;
+    let size = f.metadata()?.len();
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map_or("file".into(), |n| n.to_string_lossy().into_owned());
+    node()?.as_ref().unwrap().send_object(
+        &peer(&peer_id)?,
+        APP_ID,
+        MEDIA,
+        name.as_bytes(),
+        std::io::BufReader::new(f),
+        size,
+        &mime,
+        now(),
+    )?;
+    WAKE.notify_one();
+    Ok(())
+}
+
+/// Transfer state of a message's attachment. When complete, decrypts it
+/// once into `<data_dir>/media/` (verified; temp file + rename) and returns the path.
+pub fn media(message_id: String) -> Result<Option<MediaView>> {
+    let id = from_hex(&message_id).context("bad message id")?;
+    let g = node()?;
+    let n = g.as_ref().unwrap();
+    let Some(o) = n.object(&id)? else {
+        return Ok(None);
+    };
+    let mut path = None;
+    if o.complete || (o.total > 0 && o.have == o.total) {
+        let dir = std::path::Path::new(&*DATA_DIR.lock().unwrap()).join("media");
+        std::fs::create_dir_all(&dir)?;
+        // Peer-chosen name: keep only the extension, never a path.
+        let ext = std::path::Path::new(&o.name)
+            .extension()
+            .map(|e| {
+                e.to_string_lossy()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let out = dir.join(format!("{message_id}.{ext}"));
+        if !out.exists() {
+            let tmp = dir.join(format!("{message_id}.part"));
+            n.export_object(&id, std::io::BufWriter::new(std::fs::File::create(&tmp)?))?;
+            std::fs::rename(&tmp, &out)?;
+        }
+        path = Some(out.to_string_lossy().into_owned());
+    }
+    Ok(Some(MediaView {
+        name: o.name,
+        mime: o.mime,
+        size: o.size,
+        have: o.have as u32,
+        total: o.total as u32,
+        path,
+    }))
+}
+
 /// Sync reports from both directions, for the UI.
 pub fn events(sink: StreamSink<String>) -> Result<()> {
+    // Flush what happened before the app attached (startup, listen addresses).
+    for line in EARLY.lock().unwrap().drain(..) {
+        let _ = sink.add(line);
+    }
     *EVENTS.lock().unwrap() = Some(sink);
     Ok(())
 }
 
 fn emit(line: String) {
-    if let Some(sink) = EVENTS.lock().unwrap().as_ref() {
-        let _ = sink.add(line);
+    match EVENTS.lock().unwrap().as_ref() {
+        Some(sink) => {
+            let _ = sink.add(line);
+        }
+        None => {
+            let mut early = EARLY.lock().unwrap();
+            if early.len() < 100 {
+                early.push(line);
+            }
+        }
     }
 }
 
@@ -164,114 +277,225 @@ fn report(node: &Node, peer: &PeerId, s: &SyncStats) -> String {
         .flatten()
         .map_or_else(|| format!("stranger {}", &to_hex(peer)[..12]), |c| c.label);
     format!(
-        "synced with {name}: sent {}, new {}, carrying {}, receipts {}, refused {}/{}",
-        s.sent, s.delivered, s.carried, s.receipts, s.refused, s.refused_by_peer
+        "synced with {name}: sent {}, new {}, carrying {}, receipts {}, refused {}/{}, chunks {}{}",
+        s.sent,
+        s.delivered,
+        s.carried,
+        s.receipts,
+        s.refused,
+        s.refused_by_peer,
+        s.chunks,
+        if s.ended.is_empty() {
+            String::new()
+        } else {
+            format!(", ended: {}", s.ended)
+        }
     )
 }
 
-/// Runs one sync over an already-connected stream.
-fn sync_stream(stream: TcpStream, initiator: bool) -> Result<String> {
-    let g = node()?;
-    let node = g.as_ref().unwrap();
+/// Removes the peer from SESSIONS when the session ends, however it ends.
+struct SessionGuard(PeerId);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(s) = SESSIONS.lock().unwrap().as_mut() {
+            s.remove(&self.0);
+        }
+    }
+}
+
+/// Runs a live sync session on a libp2p stream until the peer leaves, on its
+/// own database connection. Returns "" if this peer already has a session.
+fn run_session(stream: Stream, peer: PeerId, initiator: bool, via: String) -> Result<String> {
+    // A session on an older link (Bluetooth being replaced by Wi-Fi) may still
+    // be closing: wait briefly for it instead of dropping this one.
+    let mut tries = 0;
+    while !SESSIONS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(peer)
+    {
+        tries += 1;
+        if tries > 40 {
+            return Ok(String::new());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _guard = SessionGuard(peer);
+    let (path, secret) = OPEN_ARGS
+        .lock()
+        .unwrap()
+        .clone()
+        .context("node not opened")?;
+    let node = &Node::open(&path, Identity::from_secret_bytes(&secret))?;
     rt().block_on(async {
-        let work = async {
-            let mut s = if initiator {
-                Session::initiate(stream, node.identity()).await
-            } else {
-                Session::respond(stream, node.identity()).await
-            }
-            .context("handshake")?;
-            if AUTO_ADD.load(Ordering::Relaxed) && node.contact(&s.peer.id)?.is_none() {
-                let label = format!("nearby {}", &to_hex(&s.peer.id)[..6]);
-                node.add_contact(&s.peer, &label)?;
-                emit(format!("found {label}"));
-            }
-            let stats = node.sync(&mut s, initiator, now()).await?;
-            Ok(report(node, &s.peer.id, &stats))
-        };
-        tokio::time::timeout(SYNC_TIMEOUT, work)
-            .await
-            .map_err(|_| anyhow!("sync timed out"))?
+        let mut link =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, Link::open(stream, node.identity(), peer))
+                .await
+                .map_err(|_| anyhow!("bundle exchange timed out"))?
+                .context("bundle exchange")?;
+        if AUTO_ADD.load(Ordering::Relaxed) && node.contact(&link.peer.id)?.is_none() {
+            let label = format!("nearby {}", &to_hex(&link.peer.id)[..6]);
+            node.add_contact(&link.peer, &label)?;
+            emit(format!("found {label}"));
+        }
+        emit(format!(
+            "live with {} over {via}",
+            node.contact(&link.peer.id)?
+                .map_or("stranger".into(), |c| c.label),
+        ));
+        let stats = node.sync_live(&mut link, initiator, &now, &WAKE).await?;
+        Ok(report(node, &link.peer.id, &stats))
     })
 }
 
-/// Dials `ip:port` and syncs.
-pub fn sync_with(target: String) -> Result<String> {
-    let stream = rt().block_on(TcpStream::connect(&target))?;
-    let line = sync_stream(stream, true)?;
-    emit(line.clone());
-    Ok(line)
+fn spawn_session(stream: Stream, peer: PeerId, initiator: bool, via: String) {
+    let _ = std::thread::Builder::new()
+        .name("relay-sync".into())
+        .spawn(move || match run_session(stream, peer, initiator, via) {
+            Ok(line) if line.is_empty() => {}
+            Ok(line) => emit(line),
+            Err(e) => emit(format!("sync: {e:#}")),
+        });
 }
 
-/// Accepts peers on `0.0.0.0:port` in the background: hotspot/LAN peers and
-/// the Bluetooth RFCOMM adapter (which pipes to 127.0.0.1:port).
-pub fn start_server(port: u16) -> Result<()> {
-    let listener = rt().block_on(TcpListener::bind(("0.0.0.0", port)))?;
-    std::thread::Builder::new()
-        .name("relay-server".into())
+fn connected(peer: &PeerId) -> bool {
+    CONNECTED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| c.contains(&<[u8; 4]>::try_from(&peer[..4]).unwrap()))
+}
+
+/// Keeps a session running with `peer` while it is connected on any link:
+/// if opening fails (e.g. during a Bluetooth -> Wi-Fi handover) or the
+/// session ends, it starts again on the current best link.
+fn supervise(peer: PeerId) {
+    if !SUPERVISED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(peer)
+    {
+        return; // already supervised
+    }
+    let _ = std::thread::Builder::new()
+        .name("relay-supervise".into())
         .spawn(move || {
-            loop {
-                match rt().block_on(listener.accept()) {
-                    Ok((stream, from)) => match sync_stream(stream, false) {
-                        Ok(line) => emit(line),
-                        Err(e) => emit(format!("{from}: {e:#}")),
-                    },
-                    Err(e) => {
-                        emit(format!("server stopped: {e}"));
-                        return;
+            while connected(&peer) {
+                let Ok(n) = net() else { break };
+                let pause = match rt().block_on(n.open(&peer)) {
+                    Ok(stream) => {
+                        let via = VIA
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&peer).cloned());
+                        match run_session(stream, peer, true, via.unwrap_or_else(|| "link".into()))
+                        {
+                            Ok(line) if line.is_empty() => {}
+                            Ok(line) => emit(line),
+                            Err(e) => emit(format!("sync: {e:#}")),
+                        }
+                        // Live sessions end only when a link drops; one-shot peers
+                        // (CLI) end each sync, so don't hammer them.
+                        Duration::from_secs(3)
                     }
+                    Err(_) => Duration::from_secs(1), // link switching: retry soon
+                };
+                std::thread::sleep(pause);
+            }
+            if let Some(s) = SUPERVISED.lock().unwrap().as_mut() {
+                s.remove(&peer);
+            }
+        });
+}
+
+fn net() -> Result<Net> {
+    NET.lock().unwrap().clone().context("network not started")
+}
+
+/// Dials `host:port` (Wi-Fi/LAN peer, or a Bluetooth loopback bridge). The
+/// session starts when libp2p reports the connection.
+pub fn sync_with(target: String) -> Result<String> {
+    let addr: std::net::SocketAddr = target.parse().context("expected ip:port")?;
+    let ma: Multiaddr = format!(
+        "/{}/{}/tcp/{}",
+        if addr.is_ipv4() { "ip4" } else { "ip6" },
+        addr.ip(),
+        addr.port()
+    )
+    .parse()?;
+    net()?.dial(ma);
+    Ok(format!("dialing {target}"))
+}
+
+/// Starts the libp2p network: listens on `port` (all interfaces; the
+/// Bluetooth adapters bridge to 127.0.0.1:port), discovers LAN/hotspot peers
+/// with mDNS, and runs a live sync session with every connected peer.
+pub fn start_server(port: u16) -> Result<()> {
+    let (me, my_id) = {
+        let g = node()?;
+        let n = g.as_ref().unwrap();
+        (
+            Identity::from_secret_bytes(&n.identity().to_secret_bytes()),
+            n.peer_id(),
+        )
+    };
+    let listen: Multiaddr = format!("/ip4/0.0.0.0/tcp/{port}").parse()?;
+    let net = rt().block_on(async {
+        Net::spawn(&me, &[listen], move |ev| match ev {
+            Event::Connected { peer, addr } => {
+                let via = if relay_core::net::is_bridge(&addr) {
+                    "Bluetooth"
+                } else {
+                    "Wi-Fi"
+                };
+                CONNECTED
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Default::default)
+                    .insert(peer[..4].try_into().unwrap());
+                VIA.lock()
+                    .unwrap()
+                    .get_or_insert_with(Default::default)
+                    .insert(peer, via.to_string());
+                // Only the lower ID opens the sync stream; the other accepts it.
+                if my_id < peer {
+                    supervise(peer);
                 }
             }
-        })?;
+            Event::Disconnected { peer } => {
+                if let Some(c) = CONNECTED.lock().unwrap().as_mut() {
+                    c.remove(&<[u8; 4]>::try_from(&peer[..4]).unwrap());
+                }
+            }
+            Event::Listening(a) => emit(format!("listening on {a}")),
+            Event::Discovered { peer, addr } => {
+                emit(format!("mdns found {} at {addr}", &to_hex(&peer)[..6]))
+            }
+            Event::Error(e) => emit(e),
+        })
+        .map_err(|e| anyhow!("{e}"))
+    })?;
+    let mut incoming = net.incoming();
+    *NET.lock().unwrap() = Some(net);
+    rt().spawn(async move {
+        use futures::StreamExt;
+        while let Some((peer_id, stream)) = incoming.next().await {
+            if let Some(peer) = relay_peer(&peer_id) {
+                spawn_session(stream, peer, false, "link".into());
+            }
+        }
+    });
     Ok(())
 }
 
-/// Starts nearby discovery (UDP beacons on hotspot/LAN, see
-/// `relay_core::discovery`). Each new nearby node is added as an unverified
-/// contact and synced with; known ones are re-synced at most every 30 s.
+/// Nearby mode: peers met on any link are added as unverified contacts.
+/// (Discovery itself runs inside the network: mDNS on Wi-Fi, BLE via the app.)
 pub fn start_discovery(sync_port: u16) -> Result<()> {
+    let _ = sync_port;
     AUTO_ADD.store(true, Ordering::Relaxed);
-    let me = node()?.as_ref().unwrap().identity().bundle();
-    std::thread::Builder::new()
-        .name("relay-discovery".into())
-        .spawn(move || {
-            let mut last: std::collections::HashMap<PeerId, std::time::Instant> =
-                Default::default();
-            let res = relay_core::discovery::run(&me, sync_port, |peer, addr| {
-                if last
-                    .get(&peer.id)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
-                {
-                    return;
-                }
-                last.insert(peer.id, std::time::Instant::now());
-                let added = (|| -> Result<bool> {
-                    let g = node()?;
-                    let n = g.as_ref().unwrap();
-                    if n.contact(&peer.id)?.is_some() {
-                        return Ok(false);
-                    }
-                    n.add_contact(&peer, &format!("nearby {}", &to_hex(&peer.id)[..6]))?;
-                    Ok(true)
-                })();
-                match added {
-                    Ok(true) => emit(format!("found nearby {} at {addr}", &to_hex(&peer.id)[..6])),
-                    Ok(false) => {}
-                    Err(e) => return emit(format!("discovery: {e:#}")),
-                }
-                // Only the lower peer ID dials: each sync holds the node lock, so
-                // two phones dialling each other at once would stall until timeout.
-                if me.id > peer.id {
-                    return;
-                }
-                if let Err(e) = sync_with(addr.to_string()) {
-                    emit(format!("{addr}: {e:#}"));
-                }
-            });
-            if let Err(e) = res {
-                emit(format!("discovery stopped: {e}"));
-            }
-        })?;
     Ok(())
 }
 
@@ -282,7 +506,7 @@ pub fn ble_beacon(psm: u16) -> Result<Vec<u8>> {
 }
 
 /// Kotlin heard a BLE beacon: returns the PSM to dial, or None (not ours to
-/// dial, malformed, or same advert seen in the last 30 s).
+/// dial, malformed, or same advert seen in the last 5 s).
 pub fn ble_should_dial(beacon: Vec<u8>) -> Result<Option<u16>> {
     static SEEN: Mutex<Option<std::collections::HashMap<Vec<u8>, std::time::Instant>>> =
         Mutex::new(None);
@@ -290,12 +514,18 @@ pub fn ble_should_dial(beacon: Vec<u8>) -> Result<Option<u16>> {
     let Some(psm) = relay_core::discovery::ble_should_dial(&me, &beacon) else {
         return Ok(None);
     };
+    // Already connected on some link (Wi-Fi or Bluetooth): nothing to dial.
+    let connected = CONNECTED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| c.contains(&<[u8; 4]>::try_from(&beacon[2..6]).unwrap()));
+    if connected {
+        return Ok(None);
+    }
     let mut g = SEEN.lock().unwrap();
     let seen = g.get_or_insert_with(Default::default);
-    if seen
-        .get(&beacon)
-        .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
-    {
+    if seen.get(&beacon).is_some_and(|t| t.elapsed() < RESYNC) {
         return Ok(None);
     }
     seen.insert(beacon, std::time::Instant::now());

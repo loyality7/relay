@@ -1,4 +1,4 @@
-//! Phase 0 spike: Bluetooth Classic RFCOMM client on Windows via Winsock AF_BTH.
+//! Bluetooth Classic RFCOMM client on Windows via Winsock AF_BTH.
 //!
 //! The blocking socket is bridged into an in-memory duplex stream so the same
 //! async framing code runs over it unchanged — the same shape native adapters
@@ -95,6 +95,23 @@ pub fn connect_rfcomm(addr: u64) -> io::Result<DuplexStream> {
     });
 
     Ok(ours)
+}
+
+/// Connects RFCOMM and exposes it on a one-shot loopback TCP port, so libp2p
+/// dials `/ip4/127.0.0.1/tcp/<port>` and runs Noise + Yamux over Bluetooth
+/// (same bridge shape as the Android adapter).
+pub async fn bridge(addr: u64) -> io::Result<u16> {
+    let mut bt = tokio::task::spawn_blocking(move || connect_rfcomm(addr))
+        .await
+        .map_err(io::Error::other)??;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut bt).await;
+        }
+    });
+    Ok(port)
 }
 
 #[cfg(test)]
