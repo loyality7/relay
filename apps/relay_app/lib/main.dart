@@ -13,6 +13,28 @@ import 'src/rust/frb_generated.dart';
 /// pipes connections here; hotspot/LAN peers dial it directly.
 const nodePort = 47001;
 
+const _bt = MethodChannel('relay/bt');
+const _ble = MethodChannel('relay/ble');
+
+/// BLE discovery: Kotlin only touches the radio; the core builds the advert
+/// and decides whom to dial. Peers met this way sync over an L2CAP channel.
+Future<void> startBleDiscovery() async {
+  _ble.setMethodCallHandler((call) async {
+    if (call.method != 'beacon') return;
+    final addr = call.arguments['addr'] as String;
+    final psm = await relay.bleShouldDial(beacon: call.arguments['beacon'] as Uint8List);
+    if (psm == null) return;
+    try {
+      final port = await _ble.invokeMethod<int>('dial', {'addr': addr, 'psm': psm});
+      await relay.syncWith(target: '127.0.0.1:$port');
+    } catch (e) {
+      debugPrint('ble $addr: $e');
+    }
+  });
+  final psm = await _ble.invokeMethod<int>('start');
+  await _ble.invokeMethod('advertise', await relay.bleBeacon(psm: psm!));
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await RustLib.init();
@@ -49,9 +71,22 @@ Future<relay.NodeInfo> startNode() async {
   final dir = await getApplicationSupportDirectory();
   final info = await relay.openNode(dataDir: dir.path, secretHex: secret);
   await relay.startServer(port: nodePort);
+  await relay.startDiscovery(syncPort: nodePort);
+  startBleDiscovery().catchError((e) => debugPrint('ble: $e'));
   // Public key bundle only (never the secret); lets device scripts add this node.
   if (kDebugMode) debugPrint('relay contact: ${info.contact}');
   return info;
+}
+
+/// Sync with `host:port` or `bt:<MAC>` (Bluetooth RFCOMM: Kotlin connects and
+/// hands back a loopback port for the core to dial).
+Future<String> syncTo(String target) async {
+  var dial = target;
+  if (target.startsWith('bt:')) {
+    final port = await _bt.invokeMethod<int>('dial', target.substring(3));
+    dial = '127.0.0.1:$port';
+  }
+  return relay.syncWith(target: dial);
 }
 
 class HomePage extends StatefulWidget {
@@ -153,7 +188,7 @@ class _HomePageState extends State<HomePage> {
     final target = _target.text.trim();
     if (target.isEmpty) return;
     try {
-      await relay.syncWith(target: target);
+      await syncTo(target);
     } catch (e) {
       setState(() => _log.insert(0, '$target: $e'));
     }
@@ -202,7 +237,7 @@ class _HomePageState extends State<HomePage> {
                         controller: _target,
                         decoration: const InputDecoration(
                           labelText: 'Sync with ip:port',
-                          hintText: '10.132.62.220:47001',
+                          hintText: 'host:47001 or bt:AA:BB:CC:DD:EE:FF',
                         ),
                       ),
                     ),

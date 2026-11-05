@@ -46,6 +46,21 @@ Future<String> syncWith({required String target}) =>
 Future<void> startServer({required int port}) =>
     RustLib.instance.api.crateApiNodeStartServer(port: port);
 
+/// Starts nearby discovery (UDP beacons on hotspot/LAN, see
+/// `relay_core::discovery`). Each new nearby node is added as an unverified
+/// contact and synced with; known ones are re-synced at most every 30 s.
+Future<void> startDiscovery({required int syncPort}) =>
+    RustLib.instance.api.crateApiNodeStartDiscovery(syncPort: syncPort);
+
+/// BLE advert payload for the Kotlin adapter to broadcast.
+Future<Uint8List> bleBeacon({required int psm}) =>
+    RustLib.instance.api.crateApiNodeBleBeacon(psm: psm);
+
+/// Kotlin heard a BLE beacon: returns the PSM to dial, or None (not ours to
+/// dial, malformed, or same advert seen in the last 30 s).
+Future<int?> bleShouldDial({required List<int> beacon}) =>
+    RustLib.instance.api.crateApiNodeBleShouldDial(beacon: beacon);
+
 class ContactView {
   final String peerId;
   final String label;

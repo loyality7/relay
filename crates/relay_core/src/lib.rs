@@ -6,6 +6,7 @@
 //! ([`messaging`]).
 
 pub mod atrest;
+pub mod discovery;
 pub mod frame;
 pub mod identity;
 pub mod node;

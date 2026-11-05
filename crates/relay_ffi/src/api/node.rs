@@ -5,6 +5,7 @@
 //! ponytail: one global lock; a long sync makes UI reads wait for it.
 //! Upgrade path: node actor with a command queue if that becomes visible.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,8 @@ use crate::frb_generated::StreamSink;
 static NODE: Mutex<Option<Node>> = Mutex::new(None);
 static EVENTS: Mutex<Option<StreamSink<String>>> = Mutex::new(None);
 static RT: OnceLock<Runtime> = OnceLock::new();
+/// Nearby mode: peers met by discovery are added as unverified contacts.
+static AUTO_ADD: AtomicBool = AtomicBool::new(false);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct NodeInfo {
@@ -178,6 +181,11 @@ fn sync_stream(stream: TcpStream, initiator: bool) -> Result<String> {
                 Session::respond(stream, node.identity()).await
             }
             .context("handshake")?;
+            if AUTO_ADD.load(Ordering::Relaxed) && node.contact(&s.peer.id)?.is_none() {
+                let label = format!("nearby {}", &to_hex(&s.peer.id)[..6]);
+                node.add_contact(&s.peer, &label)?;
+                emit(format!("found {label}"));
+            }
             let stats = node.sync(&mut s, initiator, now()).await?;
             Ok(report(node, &s.peer.id, &stats))
         };
@@ -216,4 +224,80 @@ pub fn start_server(port: u16) -> Result<()> {
             }
         })?;
     Ok(())
+}
+
+/// Starts nearby discovery (UDP beacons on hotspot/LAN, see
+/// `relay_core::discovery`). Each new nearby node is added as an unverified
+/// contact and synced with; known ones are re-synced at most every 30 s.
+pub fn start_discovery(sync_port: u16) -> Result<()> {
+    AUTO_ADD.store(true, Ordering::Relaxed);
+    let me = node()?.as_ref().unwrap().identity().bundle();
+    std::thread::Builder::new()
+        .name("relay-discovery".into())
+        .spawn(move || {
+            let mut last: std::collections::HashMap<PeerId, std::time::Instant> =
+                Default::default();
+            let res = relay_core::discovery::run(&me, sync_port, |peer, addr| {
+                if last
+                    .get(&peer.id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                {
+                    return;
+                }
+                last.insert(peer.id, std::time::Instant::now());
+                let added = (|| -> Result<bool> {
+                    let g = node()?;
+                    let n = g.as_ref().unwrap();
+                    if n.contact(&peer.id)?.is_some() {
+                        return Ok(false);
+                    }
+                    n.add_contact(&peer, &format!("nearby {}", &to_hex(&peer.id)[..6]))?;
+                    Ok(true)
+                })();
+                match added {
+                    Ok(true) => emit(format!("found nearby {} at {addr}", &to_hex(&peer.id)[..6])),
+                    Ok(false) => {}
+                    Err(e) => return emit(format!("discovery: {e:#}")),
+                }
+                // Only the lower peer ID dials: each sync holds the node lock, so
+                // two phones dialling each other at once would stall until timeout.
+                if me.id > peer.id {
+                    return;
+                }
+                if let Err(e) = sync_with(addr.to_string()) {
+                    emit(format!("{addr}: {e:#}"));
+                }
+            });
+            if let Err(e) = res {
+                emit(format!("discovery stopped: {e}"));
+            }
+        })?;
+    Ok(())
+}
+
+/// BLE advert payload for the Kotlin adapter to broadcast.
+pub fn ble_beacon(psm: u16) -> Result<Vec<u8>> {
+    let me = node()?.as_ref().unwrap().identity().bundle();
+    Ok(relay_core::discovery::ble_beacon(&me, psm).to_vec())
+}
+
+/// Kotlin heard a BLE beacon: returns the PSM to dial, or None (not ours to
+/// dial, malformed, or same advert seen in the last 30 s).
+pub fn ble_should_dial(beacon: Vec<u8>) -> Result<Option<u16>> {
+    static SEEN: Mutex<Option<std::collections::HashMap<Vec<u8>, std::time::Instant>>> =
+        Mutex::new(None);
+    let me = node()?.as_ref().unwrap().identity().bundle();
+    let Some(psm) = relay_core::discovery::ble_should_dial(&me, &beacon) else {
+        return Ok(None);
+    };
+    let mut g = SEEN.lock().unwrap();
+    let seen = g.get_or_insert_with(Default::default);
+    if seen
+        .get(&beacon)
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+    {
+        return Ok(None);
+    }
+    seen.insert(beacon, std::time::Instant::now());
+    Ok(Some(psm))
 }
