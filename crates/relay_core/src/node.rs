@@ -19,10 +19,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::Error;
 use crate::atrest::StorageKey;
 use crate::identity::{Bundle, Identity, PeerId};
+use crate::object::{self, ChunkId, Chunks};
 use crate::seal::{open, random_id, receipt, receipt_valid, seal};
 use crate::session::Session;
 use crate::store;
-use crate::wire::{Envelope, Kind, Message, PROTOCOL_VERSION, Receipt, Refused, Wire};
+use crate::wire::{
+    Chunk, Envelope, Kind, Manifest, Message, PROTOCOL_VERSION, Receipt, Refused, Want, Wire,
+};
 
 /// Default limits (plan §6.10). Tune after measurement.
 #[derive(Clone, Debug)]
@@ -36,6 +39,8 @@ pub struct Limits {
     pub carry_total: u64,
     /// Clock skew tolerated between peers.
     pub skew: u64,
+    /// Object chunks requested (and served) per sync turn. 16 x 128 KiB = 2 MiB.
+    pub chunks_per_turn: usize,
 }
 
 impl Default for Limits {
@@ -49,6 +54,7 @@ impl Default for Limits {
             carry_per_peer: 200 << 20,
             carry_total: 2 << 30,
             skew: 24 * 3600,
+            chunks_per_turn: 16,
         }
     }
 }
@@ -102,6 +108,22 @@ pub struct SyncStats {
     pub refused_by_peer: usize,
     /// Peer envelopes we refused.
     pub refused: usize,
+    /// Object chunks received and verified.
+    pub chunks: usize,
+    /// Chunks rejected: hash didn't match their ID.
+    pub bad_chunks: usize,
+}
+
+/// Transfer state of an object (photo, video, file) attached to a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Data chunks held / needed. `total` is 0 until the index arrives.
+    pub have: usize,
+    pub total: usize,
+    pub complete: bool,
 }
 
 const ENVELOPE: i64 = 0;
@@ -125,6 +147,8 @@ struct Turn {
     replies: Vec<Kind>,
     pending: Vec<(i64, Vec<u8>)>,
     refused: HashSet<Vec<u8>>,
+    /// Chunks we asked this peer for; only these are accepted.
+    asked: HashSet<ChunkId>,
     stats: SyncStats,
 }
 
@@ -265,6 +289,49 @@ impl Node {
         body: &[u8],
         now: u64,
     ) -> Result<Vec<u8>, Error> {
+        self.send_inner(to, app_id, content_type, body, None, now)
+    }
+
+    /// Encrypts `size` bytes from `src` into chunks and queues a message
+    /// carrying the sealed manifest; `body` is the caption (file name). The
+    /// recipient pulls chunks during sync and resumes where it stopped.
+    /// Returns the message ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_object(
+        &self,
+        to: &PeerId,
+        app_id: u32,
+        content_type: u32,
+        body: &[u8],
+        src: impl std::io::Read,
+        size: u64,
+        mime: &str,
+        now: u64,
+    ) -> Result<Vec<u8>, Error> {
+        // ponytail: no free-disk pre-check; inserts fail cleanly (rolled back) if the disk fills.
+        let expires = (now + self.limits.ttl) as i64;
+        let name = String::from_utf8_lossy(body);
+        let tx = self.db.unchecked_transaction()?;
+        let m = object::encrypt(src, size, &name, mime, |id, ct| {
+            tx.execute(
+                "INSERT OR IGNORE INTO chunks (id, data, expires_at) VALUES (?1, ?2, ?3)",
+                params![&id[..], ct, expires],
+            )?;
+            Ok(())
+        })?;
+        tx.commit()?;
+        self.send_inner(to, app_id, content_type, body, Some(m), now)
+    }
+
+    fn send_inner(
+        &self,
+        to: &PeerId,
+        app_id: u32,
+        content_type: u32,
+        body: &[u8],
+        object: Option<Manifest>,
+        now: u64,
+    ) -> Result<Vec<u8>, Error> {
         if body.len() > self.limits.body {
             return Err(Error::Invalid("message body too large"));
         }
@@ -279,6 +346,10 @@ impl Node {
             app_id,
             content_type,
             body: body.to_vec(),
+            object: object
+                .as_ref()
+                .map(|m| m.encode_to_vec())
+                .unwrap_or_default(),
             ..Default::default()
         };
         let env = seal(
@@ -307,8 +378,117 @@ impl Node {
              VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, NULL, ?7, 'queued')",
             params![id, &to[..], app_id, content_type, self.key.seal(&id, body), now, env.id],
         )?;
+        if let Some(m) = object {
+            tx.execute(
+                "INSERT INTO objects (message_id, manifest, outgoing, complete) VALUES (?1, ?2, 1, 1)",
+                params![id, self.key.seal(&id, &m.encode_to_vec())],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
+    }
+
+    // ---- objects ----
+
+    fn manifest(&self, message_id: &[u8]) -> Result<Option<(Manifest, bool)>, Error> {
+        let row: Option<(Vec<u8>, bool)> = self
+            .db
+            .query_row(
+                "SELECT manifest, complete FROM objects WHERE message_id = ?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((sealed, complete)) = row else {
+            return Ok(None);
+        };
+        let m = Manifest::decode(&self.key.open(message_id, &sealed)?[..])?;
+        Ok(Some((m, complete)))
+    }
+
+    fn has_chunk(&self, id: &[u8]) -> Result<bool, Error> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chunks WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Transfer state of the object attached to `message_id`, if any.
+    pub fn object(&self, message_id: &[u8]) -> Result<Option<ObjectInfo>, Error> {
+        let Some((m, complete)) = self.manifest(message_id)? else {
+            return Ok(None);
+        };
+        let (have, total) = match object::data_ids(&m, self)? {
+            Ok(ids) => {
+                let mut have = 0;
+                for id in &ids {
+                    have += self.has_chunk(id)? as usize;
+                }
+                (have, ids.len())
+            }
+            Err(_) => (0, 0),
+        };
+        Ok(Some(ObjectInfo {
+            name: m.name,
+            mime: m.mime,
+            size: m.size,
+            have,
+            total,
+            complete,
+        }))
+    }
+
+    /// Writes the decrypted object to `out`, verifying every chunk and the
+    /// whole-file hash. Write to a temp file and rename on success.
+    pub fn export_object(&self, message_id: &[u8], out: impl std::io::Write) -> Result<(), Error> {
+        let (m, _) = self
+            .manifest(message_id)?
+            .ok_or(Error::Invalid("no object on this message"))?;
+        object::export(&m, self, out)
+    }
+
+    /// Chunk IDs still needed for incoming objects, at most `chunks_per_turn`,
+    /// skipping ones already asked this sync. Marks finished objects complete.
+    fn wants(&self, asked: &HashSet<ChunkId>) -> Result<Vec<ChunkId>, Error> {
+        let pending: Vec<Vec<u8>> = self
+            .db
+            .prepare("SELECT message_id FROM objects WHERE outgoing = 0 AND complete = 0")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for mid in pending {
+            let Some((m, _)) = self.manifest(&mid)? else {
+                continue;
+            };
+            let missing = match object::data_ids(&m, self)? {
+                Err(index) => index,
+                Ok(ids) => {
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        if !self.has_chunk(&id)? {
+                            missing.push(id);
+                        }
+                    }
+                    if missing.is_empty() {
+                        self.db.execute(
+                            "UPDATE objects SET complete = 1 WHERE message_id = ?1",
+                            [&mid],
+                        )?;
+                    }
+                    missing
+                }
+            };
+            for id in missing {
+                if out.len() == self.limits.chunks_per_turn {
+                    return Ok(out);
+                }
+                if !asked.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Conversation with `peer`, oldest first.
@@ -370,6 +550,7 @@ impl Node {
         tx.execute("DELETE FROM envelopes WHERE expires_at < ?1", [cutoff])?;
         tx.execute("DELETE FROM receipts WHERE expires_at < ?1", [cutoff])?;
         tx.execute("DELETE FROM seen WHERE expires_at < ?1", [cutoff])?;
+        tx.execute("DELETE FROM chunks WHERE expires_at < ?1", [cutoff])?;
         tx.execute(
             "DELETE FROM handoffs WHERE id NOT IN (SELECT id FROM seen)",
             [],
@@ -402,6 +583,12 @@ impl Node {
                 for (kind, id, item) in self.outgoing(&peer, &t.refused)? {
                     t.pending.push((kind, id));
                     items.push(item);
+                }
+                let want = self.wants(&t.asked)?;
+                if !want.is_empty() {
+                    t.asked.extend(want.iter().copied());
+                    let ids = want.iter().map(|id| id.to_vec()).collect();
+                    items.push(Kind::Want(Want { ids }));
                 }
                 for item in &items {
                     send(s, item.clone()).await?;
@@ -535,6 +722,34 @@ impl Node {
                 t.refused.insert(r.envelope_id);
                 t.stats.refused_by_peer += 1;
             }
+            Kind::Want(w) => {
+                for id in w.ids.iter().take(self.limits.chunks_per_turn) {
+                    if let Some(data) = self.get(id)? {
+                        t.replies.push(Kind::Chunk(Chunk {
+                            id: id.clone(),
+                            data,
+                        }));
+                    }
+                }
+            }
+            Kind::Chunk(c) => {
+                let Ok(id) = ChunkId::try_from(&c.id[..]) else {
+                    return Ok(());
+                };
+                if !t.asked.contains(&id) {
+                    return Ok(()); // unsolicited: never store what we didn't ask for
+                }
+                if object::chunk_id(&c.data) != id {
+                    t.stats.bad_chunks += 1; // stays in `asked`: re-requested next sync
+                    return Ok(());
+                }
+                // Our own incoming objects: kept until the user deletes them.
+                self.db.execute(
+                    "INSERT OR IGNORE INTO chunks (id, data, expires_at) VALUES (?1, ?2, ?3)",
+                    params![c.id, c.data, i64::MAX],
+                )?;
+                t.stats.chunks += 1;
+            }
             Kind::Done(_) => unreachable!(),
         }
         Ok(())
@@ -587,6 +802,14 @@ impl Node {
             let Ok(sender) = PeerId::try_from(&msg.sender[..]) else {
                 refuse!("bad sender");
             };
+            let manifest = if msg.object.is_empty() {
+                None
+            } else {
+                match Manifest::decode(&msg.object[..]) {
+                    Ok(m) if object::validate(&m).is_ok() => Some(m),
+                    _ => refuse!("bad object manifest"),
+                }
+            };
             let blocked = self.contact(&sender)?.map(|c| c.status) == Some(Status::Blocked);
             let r = receipt(&self.me, env);
             let tx = self.db.unchecked_transaction()?;
@@ -601,6 +824,12 @@ impl Node {
                     params![msg.id, &sender[..], msg.app_id, msg.content_type, self.key.seal(&msg.id, &msg.body), msg.created_at, now, env.id],
                 )
                 ?;
+                if let Some(m) = manifest {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO objects (message_id, manifest, outgoing, complete) VALUES (?1, ?2, 0, 0)",
+                        params![msg.id, self.key.seal(&msg.id, &m.encode_to_vec())],
+                    )?;
+                }
                 stats.delivered += 1;
             }
             tx.execute(
@@ -706,6 +935,15 @@ impl Node {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+impl Chunks for Node {
+    fn get(&self, id: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT data FROM chunks WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?)
     }
 }
 

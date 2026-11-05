@@ -1,0 +1,190 @@
+//! Phase 2: encrypted photo/video transfer over the real Noise session,
+//! including a link cut mid-transfer and resume.
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use relay_core::identity::Identity;
+use relay_core::messaging::APP_ID;
+use relay_core::node::Node;
+use relay_core::object::CHUNK;
+use relay_core::session::Session;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+const T0: u64 = 1_800_000_000;
+const MEDIA: u32 = 2;
+
+fn node() -> Node {
+    Node::open(":memory:", Identity::generate()).unwrap()
+}
+
+fn pair() -> (Node, Node) {
+    let (a, c) = (node(), node());
+    a.add_contact(&c.identity().bundle(), "c").unwrap();
+    c.add_contact(&a.identity().bundle(), "a").unwrap();
+    (a, c)
+}
+
+fn file(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i * 31 + i / 4099) as u8).collect()
+}
+
+/// Stream that breaks after `left` bytes are written: a link dropping mid-transfer.
+struct Cut {
+    inner: DuplexStream,
+    left: usize,
+}
+
+impl AsyncRead for Cut {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Cut {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.left == 0 {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let n = buf.len().min(self.left);
+        let r = Pin::new(&mut self.inner).poll_write(cx, &buf[..n]);
+        if let Poll::Ready(Ok(w)) = r {
+            self.left -= w;
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Full sync; `cut` = bytes A may send before its link breaks.
+async fn sync(a: &Node, c: &Node, cut: usize) -> (usize, bool) {
+    let (x, y) = tokio::io::duplex(1 << 20);
+    let x = Cut {
+        inner: x,
+        left: cut,
+    };
+    let (sa, sc) = tokio::join!(
+        Session::initiate(x, a.identity()),
+        Session::respond(y, c.identity())
+    );
+    let (mut sa, mut sc) = (sa.unwrap(), sc.unwrap());
+    // A drops its end when its sync ends (as a real link does), so C sees EOF.
+    let fa = async move {
+        let _ = a.sync(&mut sa, true, T0).await;
+        drop(sa);
+    };
+    let (_, rc) = tokio::join!(fa, c.sync(&mut sc, false, T0));
+    match rc {
+        Ok(s) => (s.chunks, true),
+        Err(_) => (0, false),
+    }
+}
+
+fn export(n: &Node, id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    n.export_object(id, &mut out).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn photo_arrives_intact() {
+    let (a, c) = pair();
+    let photo = file(CHUNK * 3 + 777);
+    let id = a
+        .send_object(
+            &c.peer_id(),
+            APP_ID,
+            MEDIA,
+            b"cat.jpg",
+            &photo[..],
+            photo.len() as u64,
+            "image/jpeg",
+            T0,
+        )
+        .unwrap();
+    let (chunks, ok) = sync(&a, &c, usize::MAX).await;
+    assert!(ok);
+    assert_eq!(chunks, 4 + 1); // 4 data + 1 index
+
+    // C's copy of the message carries the object; nothing sent in clear.
+    let msg = c.messages(&a.peer_id()).unwrap().pop().unwrap();
+    assert_eq!(msg.body, b"cat.jpg");
+    let info = c.object(&msg.id).unwrap().unwrap();
+    assert_eq!(
+        (info.name.as_str(), info.mime.as_str(), info.size),
+        ("cat.jpg", "image/jpeg", photo.len() as u64)
+    );
+    assert_eq!((info.have, info.total), (4, 4));
+    assert!(export(&c, &msg.id) == photo);
+    assert!(
+        export(&a, &id) == photo,
+        "sender can re-export its own object"
+    );
+}
+
+#[tokio::test]
+async fn video_resumes_after_link_cut() {
+    let (a, c) = pair();
+    let video = file(CHUNK * 40 + 5); // 41 data chunks, ~5 MiB
+    a.send_object(
+        &c.peer_id(),
+        APP_ID,
+        MEDIA,
+        b"clip.mp4",
+        &video[..],
+        video.len() as u64,
+        "video/mp4",
+        T0,
+    )
+    .unwrap();
+
+    // Link drops after ~2.5 MiB from A.
+    let (_, ok) = sync(&a, &c, 20 * CHUNK).await;
+    assert!(!ok, "first sync must fail mid-transfer");
+    let msg = c.messages(&a.peer_id()).unwrap().pop().unwrap();
+    let part = c.object(&msg.id).unwrap().unwrap();
+    assert!(part.have > 0 && part.have < 41, "partial: {}", part.have);
+    assert!(!part.complete);
+
+    // Reconnect: only the missing chunks move.
+    let (moved, ok) = sync(&a, &c, usize::MAX).await;
+    assert!(ok);
+    assert_eq!(moved, 41 - part.have, "resume, not restart");
+    assert!(export(&c, &msg.id) == video);
+
+    // Another sync: object marked complete, nothing re-sent, no duplicates.
+    let (moved, _) = sync(&a, &c, usize::MAX).await;
+    assert_eq!(moved, 0);
+    assert!(c.object(&msg.id).unwrap().unwrap().complete);
+    assert_eq!(c.messages(&a.peer_id()).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn oversized_object_is_refused_before_sending() {
+    let (a, c) = pair();
+    let r = a.send_object(
+        &c.peer_id(),
+        APP_ID,
+        MEDIA,
+        b"x",
+        std::io::empty(),
+        3 << 30,
+        "x/x",
+        T0,
+    );
+    assert!(r.is_err());
+    assert!(a.messages(&c.peer_id()).unwrap().is_empty());
+}

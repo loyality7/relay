@@ -49,6 +49,14 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX messages_peer ON messages(peer, created_at);
     CREATE TABLE usage (peer BLOB PRIMARY KEY, bytes_carried INTEGER NOT NULL);",
+    // v2: encrypted objects (Phase 2). Chunks are ciphertext addressed by BLAKE3.
+    "CREATE TABLE chunks (id BLOB PRIMARY KEY, data BLOB NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE TABLE objects (
+        message_id BLOB PRIMARY KEY,
+        manifest   BLOB NOT NULL,          -- encoded Manifest, sealed at rest
+        outgoing   INTEGER NOT NULL,
+        complete   INTEGER NOT NULL
+    );",
 ];
 
 /// Opens (or creates) the database and runs pending migrations in one transaction.

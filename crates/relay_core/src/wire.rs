@@ -11,7 +11,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub struct Wire {
     #[prost(uint32, tag = "1")]
     pub version: u32,
-    #[prost(oneof = "Kind", tags = "2, 3, 4, 5")]
+    #[prost(oneof = "Kind", tags = "2, 3, 4, 5, 6, 7")]
     pub kind: Option<Kind>,
 }
 
@@ -26,6 +26,53 @@ pub enum Kind {
     /// End of this side's turn.
     #[prost(bool, tag = "5")]
     Done(bool),
+    /// Ask the peer for encrypted chunks by ID (resume = ask only for what's missing).
+    #[prost(message, tag = "6")]
+    Want(Want),
+    #[prost(message, tag = "7")]
+    Chunk(Chunk),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Want {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub ids: Vec<Vec<u8>>,
+}
+
+/// One encrypted object chunk. `id` = BLAKE3(data), checked on receipt.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Chunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
+
+/// Encrypted object (photo, video, any file), sent inside a sealed `Message`,
+/// so only the recipient sees the key (plan §6.5). Chunks travel separately,
+/// addressed by BLAKE3 of their ciphertext; the list of chunk IDs is itself
+/// encrypted and chunked (the "index"), so the manifest stays small.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Manifest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub object_id: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub mime: String,
+    #[prost(uint64, tag = "4")]
+    pub size: u64,
+    #[prost(uint32, tag = "5")]
+    pub chunk_size: u32,
+    /// Per-object XChaCha20-Poly1305 key. Never leaves the sealed message.
+    #[prost(bytes = "vec", tag = "6")]
+    pub key: Vec<u8>,
+    /// Chunk IDs of the encrypted index (the list of data chunk IDs).
+    #[prost(bytes = "vec", repeated, tag = "7")]
+    pub index: Vec<Vec<u8>>,
+    /// BLAKE3 of the whole plaintext: final integrity check.
+    #[prost(bytes = "vec", tag = "8")]
+    pub hash: Vec<u8>,
 }
 
 /// Network layer: the only thing carriers see (§6.3). Sender is inside `ciphertext`.
@@ -123,6 +170,9 @@ pub struct Message {
     pub content_type: u32,
     #[prost(bytes = "vec", tag = "8")]
     pub body: Vec<u8>,
+    /// Encoded `Manifest` when the message carries an object; empty otherwise.
+    #[prost(bytes = "vec", tag = "9")]
+    pub object: Vec<u8>,
 }
 
 /// Encoded `Message` plus the sender's Ed25519 signature over it.

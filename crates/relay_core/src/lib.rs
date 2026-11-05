@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod frame;
 pub mod identity;
 pub mod node;
+pub mod object;
 pub mod seal;
 pub mod session;
 pub mod store;
