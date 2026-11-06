@@ -97,6 +97,12 @@ pub struct Envelope {
     pub enc: Vec<u8>,
     #[prost(bytes = "vec", tag = "8")]
     pub ciphertext: Vec<u8>,
+    /// IDs (BLAKE3 of ciphertext) of the attached object's chunks, so a
+    /// carrier can fetch and hold them. Reveals only the chunk count (= size
+    /// class), never content. Not in the AAD: a tampered list only makes a
+    /// carrier fetch chunks the recipient will not ask for.
+    #[prost(bytes = "vec", repeated, tag = "9")]
+    pub chunks: Vec<Vec<u8>>,
 }
 
 impl Envelope {

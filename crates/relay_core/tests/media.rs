@@ -249,3 +249,51 @@ async fn live_session_delivers_while_connected() {
         "receipts came back: {a_msgs:?}"
     );
 }
+
+/// Phase 3 exit: A -> B -> C with a photo, A and C never meet. B holds only
+/// ciphertext chunks and cannot read the photo.
+#[tokio::test]
+async fn photo_travels_through_carrier() {
+    let (a, b, c) = (node(), node(), node());
+    for (x, y) in [(&a, &b), (&b, &c), (&a, &c)] {
+        x.add_contact(&y.identity().bundle(), "p").unwrap();
+        y.add_contact(&x.identity().bundle(), "p").unwrap();
+    }
+    let photo = file(CHUNK * 3 + 777);
+    let id = a
+        .send_object(
+            &c.peer_id(),
+            APP_ID,
+            MEDIA,
+            b"cat.jpg",
+            &photo[..],
+            photo.len() as u64,
+            "image/jpeg",
+            T0,
+        )
+        .unwrap();
+
+    // A meets B only: B takes the envelope and fetches every chunk.
+    let (chunks, ok) = sync(&a, &b, usize::MAX).await;
+    assert!(ok);
+    assert_eq!(chunks, 5, "carrier holds 4 data + 1 index chunks");
+    assert_eq!(b.carrying().unwrap().0, 1);
+    assert!(
+        b.messages(&a.peer_id()).unwrap().is_empty(),
+        "carrier sees no message"
+    );
+
+    // Later B meets C: C gets the message and the whole file from B.
+    let (chunks, ok) = sync(&b, &c, usize::MAX).await;
+    assert!(ok);
+    assert_eq!(chunks, 5);
+    let msg = c.messages(&a.peer_id()).unwrap().pop().unwrap();
+    assert!(export(&c, &msg.id) == photo);
+
+    // C's receipt goes back via B; B then drops the envelope and its chunks.
+    sync(&b, &c, usize::MAX).await;
+    sync(&a, &b, usize::MAX).await;
+    assert_eq!(b.carrying().unwrap().0, 0);
+    let st = a.messages(&c.peer_id()).unwrap();
+    assert_eq!(st.iter().find(|m| m.id == id).unwrap().status, "delivered");
+}

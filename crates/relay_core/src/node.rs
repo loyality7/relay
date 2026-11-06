@@ -129,6 +129,9 @@ pub struct ObjectInfo {
 const ENVELOPE: i64 = 0;
 const RECEIPT: i64 = 1;
 const MAX_TURNS: usize = 16;
+/// Most chunks a carrier will fetch for one envelope (512 MiB of media).
+pub const MAX_CARRY_CHUNKS: usize = 4096;
+
 /// Chunk IDs per Want (fits one session message: ~34 B each, 256 KiB max).
 /// One Want covers ~900 MiB of media; the rest is asked after it arrives.
 const MAX_WANT: usize = 7000;
@@ -264,6 +267,75 @@ impl Node {
         Ok(out)
     }
 
+    /// Renames a contact (local label only).
+    pub fn rename_contact(&self, peer: &PeerId, label: &str) -> Result<(), Error> {
+        let n = self.db.execute(
+            "UPDATE contacts SET label = ?2 WHERE peer_id = ?1",
+            params![&peer[..], label],
+        )?;
+        if n == 0 {
+            return Err(Error::Invalid("unknown contact"));
+        }
+        Ok(())
+    }
+
+    /// Forgets a contact and our chat with them. Envelopes we carry for
+    /// others are untouched.
+    pub fn remove_contact(&self, peer: &PeerId) -> Result<(), Error> {
+        self.db
+            .execute("DELETE FROM messages WHERE peer = ?1", [&peer[..]])?;
+        self.db
+            .execute("DELETE FROM contacts WHERE peer_id = ?1", [&peer[..]])?;
+        Ok(())
+    }
+
+    /// Remembers where `peer` was last seen on the LAN (a multiaddr).
+    pub fn set_addr(&self, peer: &PeerId, addr: &str) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO peer_addrs (peer, addr) VALUES (?1, ?2)",
+            params![&peer[..], addr],
+        )?;
+        Ok(())
+    }
+
+    /// Last known addresses of our contacts (blocked ones left out).
+    pub fn contact_addrs(&self) -> Result<Vec<(PeerId, String)>, Error> {
+        let mut st = self.db.prepare(
+            "SELECT a.peer, a.addr FROM peer_addrs a JOIN contacts c ON c.peer_id = a.peer
+             WHERE c.status != 2",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (p, a) = row?;
+            if let Ok(p) = PeerId::try_from(&p[..]) {
+                out.push((p, a));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Our self-chosen name, shown to peers we link with ("" = none).
+    pub fn set_name(&self, name: &str) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('name', ?1)",
+            [crate::link::clean_name(name.as_bytes())],
+        )?;
+        Ok(())
+    }
+
+    pub fn name(&self) -> Result<String, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM settings WHERE key = 'name'", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
     /// "Carry for contacts" (default on).
     pub fn set_carry(&self, on: bool) -> Result<(), Error> {
         self.db.execute(
@@ -361,17 +433,30 @@ impl Node {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        let env = seal(
+        let mut env = seal(
             &self.me,
             &c.bundle,
             msg,
             now + self.limits.ttl,
             self.limits.hop_limit,
         )?;
-        let data = env.encode_to_vec();
-        if data.len() > self.limits.envelope {
+        if env.encoded_len() > self.limits.envelope {
             return Err(Error::Invalid("envelope too large"));
         }
+        if let Some(m) = &object {
+            // Let carriers fetch the chunks too (objects too big to carry go direct only).
+            if let Ok(data) = object::data_ids(m, self)?
+                && m.index.len() + data.len() <= MAX_CARRY_CHUNKS
+            {
+                env.chunks = m
+                    .index
+                    .iter()
+                    .cloned()
+                    .chain(data.iter().map(|id| id.to_vec()))
+                    .collect();
+            }
+        }
+        let data = env.encode_to_vec();
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO envelopes (id, destination, data, hop_limit, expires_at, mine, from_peer, size)
@@ -510,6 +595,25 @@ impl Node {
                 if !asked.contains(&id) {
                     out.push(id);
                 }
+            }
+        }
+        // Chunks of envelopes we carry for others.
+        let carried: Vec<Vec<u8>> = self
+            .db
+            .prepare(
+                "SELECT DISTINCT chunk_id FROM carried_chunks
+                 WHERE chunk_id NOT IN (SELECT id FROM chunks)",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in carried {
+            if out.len() == limit {
+                break;
+            }
+            if let Ok(id) = ChunkId::try_from(&id[..])
+                && !asked.contains(&id)
+            {
+                out.push(id);
             }
         }
         Ok(out)
@@ -839,10 +943,20 @@ impl Node {
                     t.stats.bad_chunks += 1; // stays in `asked`: re-requested next sync
                     return Ok(());
                 }
-                // Our own incoming objects: kept until the user deletes them.
+                // Carried for others: expires with the envelope. Our own
+                // incoming objects: kept until the user deletes them.
+                let expires: i64 = self
+                    .db
+                    .query_row(
+                        "SELECT MAX(e.expires_at) FROM carried_chunks cc
+                         JOIN envelopes e ON e.id = cc.envelope_id WHERE cc.chunk_id = ?1",
+                        [&c.id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )?
+                    .unwrap_or(i64::MAX);
                 self.db.execute(
                     "INSERT OR IGNORE INTO chunks (id, data, expires_at) VALUES (?1, ?2, ?3)",
-                    params![c.id, c.data, i64::MAX],
+                    params![c.id, c.data, expires],
                 )?;
                 t.stats.chunks += 1;
             }
@@ -869,7 +983,13 @@ impl Node {
         if env.version != PROTOCOL_VERSION {
             refuse!("unsupported envelope version");
         }
-        if env.id.len() != 16 || env.destination.len() != 32 || size > self.limits.envelope {
+        if env.id.len() != 16
+            || env.destination.len() != 32
+            || env.chunks.len() > MAX_CARRY_CHUNKS
+            || env.chunks.iter().any(|c| c.len() != 32)
+            || size - env.chunks.len() * 34 > self.limits.envelope
+        // 34 B per listed ID
+        {
             refuse!("malformed envelope");
         }
         let skew = self.limits.skew;
@@ -959,7 +1079,8 @@ impl Node {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             ?;
-        let size = size as u64;
+        // Quota counts the media we will fetch, not just the envelope.
+        let size = size as u64 + (env.chunks.len() * object::CHUNK) as u64;
         if per_peer + size > self.limits.carry_per_peer || total + size > self.limits.carry_total {
             refuse!("carry quota exceeded");
         }
@@ -977,6 +1098,12 @@ impl Node {
             "INSERT INTO seen (id, expires_at) VALUES (?1, ?2)",
             params![env.id, env.expires_at],
         )?;
+        for c in &env.chunks {
+            tx.execute(
+                "INSERT OR IGNORE INTO carried_chunks (envelope_id, chunk_id) VALUES (?1, ?2)",
+                params![env.id, c],
+            )?;
+        }
         tx.execute(
             "INSERT INTO usage (peer, bytes_carried) VALUES (?1, ?2)
              ON CONFLICT(peer) DO UPDATE SET bytes_carried = bytes_carried + ?2",

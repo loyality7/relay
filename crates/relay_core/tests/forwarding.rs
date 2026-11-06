@@ -272,3 +272,21 @@ async fn carrier_restart_keeps_carried_envelope() {
     drop(b);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn remembers_contact_addresses_but_not_blocked() {
+    let (a, b, c) = (node(), node(), node());
+    befriend(&a, &b);
+    befriend(&a, &c);
+    a.set_addr(&b.peer_id(), "/ip4/192.168.1.44/tcp/47001")
+        .unwrap();
+    a.set_addr(&b.peer_id(), "/ip4/192.168.1.45/tcp/47001")
+        .unwrap(); // moved
+    a.set_addr(&c.peer_id(), "/ip4/192.168.1.46/tcp/47001")
+        .unwrap();
+    a.set_status(&c.peer_id(), Status::Blocked).unwrap();
+    assert_eq!(
+        a.contact_addrs().unwrap(),
+        [(b.peer_id(), "/ip4/192.168.1.45/tcp/47001".to_string())]
+    );
+}

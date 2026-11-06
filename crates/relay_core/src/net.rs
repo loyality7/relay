@@ -12,8 +12,9 @@
 use std::time::Duration;
 
 use futures::StreamExt;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{StreamProtocol, identity, mdns, noise, ping, tcp, yamux};
+use libp2p::{StreamProtocol, identify, identity, mdns, noise, ping, tcp, yamux};
 use tokio::sync::mpsc;
 
 use crate::identity::{Identity, PeerId};
@@ -36,13 +37,25 @@ struct Behaviour {
     /// Detects links that died silently (Wi-Fi off, out of range) so the
     /// peer can be reached again over another link at once.
     ping: ping::Behaviour,
+    /// Peers tell each other their current listen addresses on every
+    /// connection, so a changed IP is learned at once.
+    identify: identify::Behaviour,
     stream: libp2p_stream::Behaviour,
+}
+
+/// Dial `addr` only if `peer` is there: libp2p drops the connection after the
+/// Noise handshake if a different key answers (e.g. someone else got the IP).
+fn dial_peer(peer: libp2p::PeerId, addr: Multiaddr) -> DialOpts {
+    DialOpts::peer_id(peer)
+        .addresses(vec![addr])
+        .condition(PeerCondition::Always)
+        .build()
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
     Listening(Multiaddr),
-    /// mDNS saw a peer on the local network.
+    /// A peer was seen at a LAN address (mDNS, or a successful dial).
     Discovered {
         peer: PeerId,
         addr: Multiaddr,
@@ -63,7 +76,8 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Net {
     control: Control,
-    dial: mpsc::UnboundedSender<Multiaddr>,
+    /// (peer to keep redialing, address). `None` = dial once.
+    dial: mpsc::UnboundedSender<(Option<libp2p::PeerId>, Multiaddr)>,
 }
 
 impl Net {
@@ -87,6 +101,10 @@ impl Net {
                         key.public().to_peer_id(),
                     )?,
                     stream: libp2p_stream::Behaviour::new(),
+                    identify: identify::Behaviour::new(identify::Config::new(
+                        "/relay/id/1".into(),
+                        key.public(),
+                    )),
                     ping: ping::Behaviour::new(
                         ping::Config::new()
                             .with_interval(Duration::from_secs(5))
@@ -101,9 +119,9 @@ impl Net {
             swarm.listen_on(addr.clone())?;
         }
         let control = swarm.behaviour().stream.new_control();
-        let (dial, mut dials) = mpsc::unbounded_channel::<Multiaddr>();
+        let (dial, mut dials) = mpsc::unbounded_channel::<(Option<libp2p::PeerId>, Multiaddr)>();
         tokio::spawn(async move {
-            // Peers mDNS has seen; redialed while not connected (mDNS repeats
+            // Peers mDNS has seen (or the app remembered); redialed while not connected (mDNS repeats
             // announcements only every few minutes, so one failed handshake
             // must not leave a nearby peer unreachable).
             // peer -> (address, failures, next attempt). Failed redials back
@@ -126,6 +144,11 @@ impl Net {
                               p: &libp2p::PeerId| {
                 conns.get(p).is_none_or(|c| c.iter().all(|(_, bt)| *bt))
             };
+            // Remote IP per connection, to pick the right Identify address.
+            let mut remote_ip: std::collections::HashMap<
+                libp2p::swarm::ConnectionId,
+                std::net::Ipv4Addr,
+            > = Default::default();
             let mut redial = tokio::time::interval(REDIAL);
             loop {
                 tokio::select! {
@@ -133,43 +156,68 @@ impl Net {
                         let now = tokio::time::Instant::now();
                         for (peer, (addr, _, next)) in &nearby {
                             if *next <= now && wants_wifi(&conns, peer) {
-                                let _ = swarm.dial(addr.clone());
+                                let _ = swarm.dial(dial_peer(*peer, addr.clone()));
                             }
                         }
                     }
-                    Some(addr) = dials.recv() => {
-                        if let Err(e) = swarm.dial(addr.clone()) {
-                            on_event(Event::Error(format!("dial {addr}: {e}")));
+                    Some((peer, addr)) = dials.recv() => match peer {
+                        // Remembered address: background redial, failures stay quiet.
+                        Some(p) => {
+                            nearby.entry(p).or_insert((addr, 0, tokio::time::Instant::now()));
                         }
-                    }
+                        None => {
+                            if let Err(e) = swarm.dial(addr.clone()) {
+                                on_event(Event::Error(format!("dial {addr}: {e}")));
+                            }
+                        }
+                    },
                     ev = swarm.select_next_some() => match ev {
                         SwarmEvent::NewListenAddr { address, .. } => on_event(Event::Listening(address)),
                         SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event { connection, result: Err(_), .. })) => {
                             // Dead link: close it so Disconnected fires and other links take over.
                             swarm.close_connection(connection);
                         }
-                        SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(gone))) => {
-                            for (peer, _) in gone {
-                                nearby.remove(&peer);
-                            }
-                        }
+                        // mDNS "expired" is ignored: power-saving phones miss
+                        // announcements while still reachable. Unreachable
+                        // peers just back off to 5 min.
                         SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(found))) => {
                             for (peer, addr) in found {
                                 if let Some(p) = relay_peer(&peer) {
                                     on_event(Event::Discovered { peer: p, addr: addr.clone() });
                                 }
                                 if wants_wifi(&conns, &peer) {
-                                    let _ = swarm.dial(addr.clone());
+                                    let _ = swarm.dial(dial_peer(peer, addr.clone()));
                                 }
                                 nearby.insert(peer, (addr, 0, tokio::time::Instant::now()));
                             }
                         }
+                        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, connection_id, info })) => {
+                            // Their listen address on the IP we reached them at
+                            // (skips loopback/Bluetooth and other interfaces).
+                            let ip = remote_ip.get(&connection_id).copied();
+                            let found = info.listen_addrs.into_iter().find(|a| ip.is_some() && ip_of(a) == ip);
+                            if let (Some(addr), Some(p)) = (found, relay_peer(&peer_id)) {
+                                nearby.insert(peer_id, (addr.clone(), 0, tokio::time::Instant::now()));
+                                on_event(Event::Discovered { peer: p, addr });
+                            }
+                        }
                         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
+                            if let Some(ip) = ip_of(endpoint.get_remote_address()) {
+                                remote_ip.insert(connection_id, ip);
+                            }
                             if let Some((_, fails, _)) = nearby.get_mut(&peer_id) {
                                 *fails = 0;
                             }
                             let addr = endpoint.get_remote_address().clone();
                             let bt = is_bridge(&addr);
+                            if endpoint.is_dialer() && !bt {
+                                // A dialed LAN address is where the peer listens:
+                                // keep redialing it and let the app remember it.
+                                nearby.insert(peer_id, (addr.clone(), 0, tokio::time::Instant::now()));
+                                if let Some(p) = relay_peer(&peer_id) {
+                                    on_event(Event::Discovered { peer: p, addr: addr.clone() });
+                                }
+                            }
                             let list = conns.entry(peer_id).or_default();
                             let upgrade = !bt && !list.is_empty() && list.iter().all(|(_, b)| *b);
                             if upgrade {
@@ -185,6 +233,7 @@ impl Net {
                             }
                         }
                         SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                            remote_ip.remove(&connection_id);
                             if let Some(list) = conns.get_mut(&peer_id) {
                                 list.retain(|(id, _)| *id != connection_id);
                             }
@@ -215,7 +264,15 @@ impl Net {
 
     /// Dials an address (e.g. a Bluetooth loopback bridge).
     pub fn dial(&self, addr: Multiaddr) {
-        let _ = self.dial.send(addr);
+        let _ = self.dial.send((None, addr));
+    }
+
+    /// Keeps redialing `peer` at `addr` (last address it was seen at) while
+    /// not connected, with backoff. mDNS alone misses power-saving phones.
+    pub fn remember(&self, peer: &PeerId, addr: Multiaddr) {
+        if let Some(p) = net_peer(peer) {
+            let _ = self.dial.send((Some(p), addr));
+        }
     }
 
     /// Opens a sync stream to a connected peer.
@@ -235,6 +292,14 @@ impl Net {
             .accept(SYNC_PROTOCOL)
             .expect("sync protocol accepted twice")
     }
+}
+
+/// Non-loopback IPv4 of an address (LAN peers; Bluetooth bridges are loopback).
+fn ip_of(addr: &Multiaddr) -> Option<std::net::Ipv4Addr> {
+    addr.iter().find_map(|p| match p {
+        libp2p::multiaddr::Protocol::Ip4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    })
 }
 
 /// Bluetooth links reach libp2p through a loopback bridge.

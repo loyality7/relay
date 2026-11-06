@@ -1,7 +1,8 @@
-# ADR-0008: Nearby links, discovery, live sessions and link estimation
+# ADR-0008: Nearby links, discovery and live sessions
 
-Status: accepted (2026-11-05). Code: `relay_core::discovery`, `node.rs`
-(`sync_live`, `LinkEstimate`), `relay_ffi`, Android `BleLink.kt`.
+Status: accepted (2026-11-05), revised 2026-11-06 for libp2p (ADR-0001 rev 2).
+Code: `relay_core::net`, `relay_core::discovery`, `node.rs` (`sync_live`),
+`relay_ffi::api::node` (`supervise`), Android `BleLink.kt`, `bt_windows.rs`.
 
 ## Split of responsibilities
 
@@ -9,55 +10,68 @@ Status: accepted (2026-11-05). Code: `relay_core::discovery`, `node.rs`
   reach Android's Bluetooth APIs, so `BleLink.kt` advertises the bytes the
   core gives it, reports the beacons it hears, and opens L2CAP channels on
   request. Discovery logic, dial decisions and contact handling live in Rust.
-  Wi-Fi discovery is pure Rust.
+- Transport, encryption and multiplexing are libp2p (TCP + Noise + Yamux,
+  mDNS, ping, libp2p-stream on `/relay/sync/1`). Our own session, frame and
+  UDP-beacon code was removed.
 
 ## Links
 
-- **BLE** finds peers and carries data over L2CAP CoC (Android 10+). No pairing.
-  The advert must be *connectable*: a non-connectable advert uses an address
-  nobody can dial.
-- **Bluetooth Classic phone↔phone is not used.** Android hides its own MAC and
-  limits discoverability (plan §4.9). Classic stays the phone↔PC link.
-- **Wi-Fi / hotspot / LAN:** UDP beacons on port 47002 every 5 s, with a
-  unicast reply so both sides learn each other. Android needs a MulticastLock.
-- If a peer was heard on Wi-Fi in the last 15 s, BLE leaves it alone, so the
-  session runs on the faster link.
-- Only the **lower peer ID dials**. Two phones dialing each other at once would deadlock.
-- The local loopback bridge must use `127.0.0.1` explicitly; Android's
-  `getLoopbackAddress()` may return `::1`.
+- **Wi-Fi / hotspot / LAN:** libp2p mDNS. Android needs a MulticastLock held
+  in a field (a local one is garbage-collected and mDNS silently dies).
+- **BLE** finds peers (6-byte beacon: L2CAP PSM + 4-byte ID prefix) and
+  carries data over L2CAP CoC (Android 10+). No pairing. The advert must be
+  *connectable*: a non-connectable advert uses an address nobody can dial.
+- **Bluetooth bridge:** BLE L2CAP / RFCOMM (Android) and RFCOMM (Windows) are
+  piped to loopback TCP; libp2p dials `/ip4/127.0.0.1/tcp/<port>`. Use
+  `127.0.0.1` explicitly; Android's `getLoopbackAddress()` may return `::1`.
+  `net::is_bridge(addr)` = loopback = Bluetooth.
+- **Bluetooth Classic phone↔phone is not used** (Android hides its MAC,
+  limits discoverability, plan §4.9). Classic stays the phone↔PC link.
+- Only the **lower peer ID dials** over BLE; no BLE dial if already connected.
+
+## Link choice and handover
+
+- **Wi-Fi preferred per peer.** A new non-loopback connection closes the
+  loopback (Bluetooth) connections to that peer and re-emits Connected.
+- **Dead links:** libp2p ping (5 s interval, 10 s timeout) closes a link that
+  went away (Wi-Fi off), so Bluetooth takes over.
+- mDNS peers are redialed every 10 s with exponential backoff to 5 min, so a
+  peer reachable only over Bluetooth is upgraded when Wi-Fi returns.
+- Each hop uses its own best link; multi-hop routes mix links freely.
+- Verified on two phones 2026-11-06: Wi-Fi → Redmi Wi-Fi off → Bluetooth in
+  ~15 s → Wi-Fi back → session returns to Wi-Fi.
 
 ## Live sessions
 
-- While a peer is in range the session stays open (`Node::sync_live`). It uses
-  the same turns as one-shot sync. When idle, each turn waits up to 1 s or
-  until a local send wakes it, so messages leave at once.
-- A dead link is detected after 15 s of silence; a handshake must finish in 20 s.
-  Any drop ends the session cleanly, and unconfirmed items stay queued for the next link.
-- Syncs use a **second database connection** (WAL), so a long transfer never
-  blocks sending or reading in the UI.
-- One live peer at a time for now (ponytail; multiple sessions later).
+- While a peer is connected the session stays open (`Node::sync_live`), same
+  turns as one-shot sync. When idle, each turn waits up to 1 s or until a
+  local send wakes it, so messages leave at once.
+- Dead after 15 s of silence; I/O errors end the session cleanly, and
+  unconfirmed items stay queued for the next link.
+- **Supervisor** (`supervise(peer)`): one thread per peer keeps a session
+  running while connected on any link; retries 1 s after an open failure,
+  3 s after a session ends (covers Bluetooth ↔ Wi-Fi handover).
+- One session per peer; many peers at once. Each session opens its own
+  database connection (WAL), so transfers never block the UI.
 
-## Link estimation (no fixed sizes)
+## Media transfer (no fixed sizes)
 
-- Media round size comes from a **BBR model** (Cardwell et al., ACM Queue
-  2016, as in TCP BBR and QUIC):
-  - Bottleneck bandwidth = windowed **max** of measured delivery rates (last 10 rounds).
-  - Propagation delay = windowed **min** of measured round trips (last 10 rounds).
-  - Round bytes = bandwidth × max(2 × RTT, 1 s target).
-- It starts at 1 chunk and at most doubles per round until the filters fill.
-- The only fixed number is a 64 MiB memory guard per round, which is not a speed limit.
-- Phones don't let apps set Bluetooth or Wi-Fi transmit power, so measured
-  throughput stands in for range.
+- Receiver sends one Want for everything missing; sender streams the chunks
+  back-to-back from disk (flat memory).
+- Speed comes from the links' own flow control (TCP, L2CAP credits, Yamux).
+  The earlier BBR estimator was removed. Only safety limits are fixed.
+- "Delivered" for media = whole object verified: the receipt is held until
+  the object completes.
 
-## Reliability (unchanged guarantees, now also in live mode)
+## Reliability
 
-- Damage: Noise AEAD per message, plus BLAKE3 and AEAD per chunk. Corrupt data is never stored.
+- Damage: Noise AEAD per stream, plus BLAKE3 and AEAD per chunk. Corrupt data is never stored.
 - Loss: an item counts as handed over only when the peer's next turn arrives,
   and as delivered only on a signed receipt. Anything else is re-sent.
 - Duplicates: a persisted seen-set; a re-sent message shows once.
 
 ## Test-only shortcuts (to be replaced, see ADR-0009)
 
-- Beacons carry stable IDs (a 4-byte prefix on BLE, the full bundle on Wi-Fi),
-  so devices can be tracked.
+- BLE beacons carry a stable 4-byte ID prefix; mDNS announces the PeerId.
+  Devices can be tracked.
 - Nearby peers are auto-added as unverified contacts (trust on first use).

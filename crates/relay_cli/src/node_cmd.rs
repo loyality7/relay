@@ -134,6 +134,22 @@ fn inbox(who: &str) -> R {
             t => format!("<content type {t}, {} bytes>", m.body.len()),
         };
         println!("{} {dir} [{}] {body}", m.created_at, m.status);
+        // Attached file: export it (verifies every chunk + whole-file hash).
+        if let Ok(Some(o)) = node.object(&m.id) {
+            if o.complete && !m.outgoing {
+                let out = home().join(format!("received-{}", o.name.replace(['/', '\\'], "_")));
+                let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+                node.export_object(&m.id, f).map_err(|e| e.to_string())?;
+                println!(
+                    "   file {} ({} bytes) verified -> {}",
+                    o.name,
+                    o.size,
+                    out.display()
+                );
+            } else {
+                println!("   file {} {}/{} chunks", o.name, o.have, o.total);
+            }
+        }
     }
     Ok(())
 }
@@ -215,6 +231,11 @@ async fn sync(target: &str) -> R {
         Event::Error(e) => {
             let _ = tx.send(Err(e));
         }
+        Event::Discovered { peer, addr } => {
+            if let Ok(n) = open() {
+                let _ = n.set_addr(&peer, &addr.to_string());
+            }
+        }
         _ => {}
     })
     .map_err(|e| e.to_string())?;
@@ -249,11 +270,19 @@ async fn serve(addr: &str) -> R {
         }
         Event::Error(e) => eprintln!("{e}"),
         Event::Discovered { peer, addr } => {
-            println!("mdns found {} at {addr}", &to_hex(&peer)[..12])
+            println!("mdns found {} at {addr}", &to_hex(&peer)[..12]);
+            if let Ok(n) = open() {
+                let _ = n.set_addr(&peer, &addr.to_string());
+            }
         }
         Event::Disconnected { .. } => {}
     })
     .map_err(|e| e.to_string())?;
+    for (peer, a) in node.contact_addrs().map_err(|e| e.to_string())? {
+        if let Ok(a) = a.parse() {
+            net.remember(&peer, a);
+        }
+    }
     println!("{} serving (mDNS discovery on)", &to_hex(&my_id)[..12]);
     let mut incoming = net.incoming();
     // ponytail: one sync at a time (Node is single-owner). Fine for a CLI node.

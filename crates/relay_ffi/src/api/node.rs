@@ -72,6 +72,8 @@ pub struct MessageView {
 #[flutter_rust_bridge::frb(init)]
 pub fn init_app() {
     flutter_rust_bridge::setup_default_user_utils();
+    // Library trace logs (yamux, libp2p) flood logcat and push our own lines out.
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 /// New identity secret (hex). The app stores it in platform secure storage.
@@ -131,6 +133,33 @@ pub fn add_contact(contact: String, label: String) -> Result<()> {
         .context("invalid contact string")?;
     node()?.as_ref().unwrap().add_contact(&bundle, &label)?;
     Ok(())
+}
+
+pub fn rename_contact(peer_id: String, label: String) -> Result<()> {
+    let label = relay_core::link::clean_name(label.as_bytes());
+    if label.is_empty() {
+        return Err(anyhow!("name is empty"));
+    }
+    node()?
+        .as_ref()
+        .unwrap()
+        .rename_contact(&peer(&peer_id)?, &label)?;
+    Ok(())
+}
+
+pub fn remove_contact(peer_id: String) -> Result<()> {
+    node()?.as_ref().unwrap().remove_contact(&peer(&peer_id)?)?;
+    Ok(())
+}
+
+/// Our self-chosen name (any name, never a real ID); "" = none.
+pub fn set_name(name: String) -> Result<()> {
+    node()?.as_ref().unwrap().set_name(&name)?;
+    Ok(())
+}
+
+pub fn my_name() -> Result<String> {
+    Ok(node()?.as_ref().unwrap().name()?)
 }
 
 pub fn contacts() -> Result<Vec<ContactView>> {
@@ -329,15 +358,30 @@ fn run_session(stream: Stream, peer: PeerId, initiator: bool, via: String) -> Re
         .context("node not opened")?;
     let node = &Node::open(&path, Identity::from_secret_bytes(&secret))?;
     rt().block_on(async {
-        let mut link =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, Link::open(stream, node.identity(), peer))
-                .await
-                .map_err(|_| anyhow!("bundle exchange timed out"))?
-                .context("bundle exchange")?;
-        if AUTO_ADD.load(Ordering::Relaxed) && node.contact(&link.peer.id)?.is_none() {
-            let label = format!("nearby {}", &to_hex(&link.peer.id)[..6]);
-            node.add_contact(&link.peer, &label)?;
-            emit(format!("found {label}"));
+        let mut link = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            Link::open_named(stream, node.identity(), &node.name()?, peer),
+        )
+        .await
+        .map_err(|_| anyhow!("bundle exchange timed out"))?
+        .context("bundle exchange")?;
+        let default = format!("nearby {}", &to_hex(&link.peer.id)[..6]);
+        let named = if link.peer_name.is_empty() {
+            default.clone()
+        } else {
+            link.peer_name.clone()
+        };
+        match node.contact(&link.peer.id)? {
+            None if AUTO_ADD.load(Ordering::Relaxed) => {
+                node.add_contact(&link.peer, &named)?;
+                emit(format!("found {named}"));
+            }
+            // Auto label still in place: show the name they chose. A label
+            // the user typed is never overwritten.
+            Some(c) if c.label == default && named != default => {
+                node.rename_contact(&link.peer.id, &named)?
+            }
+            _ => {}
         }
         emit(format!(
             "live with {} over {via}",
@@ -472,6 +516,9 @@ pub fn start_server(port: u16) -> Result<()> {
             }
             Event::Listening(a) => emit(format!("listening on {a}")),
             Event::Discovered { peer, addr } => {
+                if let Ok(g) = node() {
+                    let _ = g.as_ref().map(|n| n.set_addr(&peer, &addr.to_string()));
+                }
                 emit(format!("mdns found {} at {addr}", &to_hex(&peer)[..6]))
             }
             Event::Error(e) => emit(e),
@@ -479,12 +526,22 @@ pub fn start_server(port: u16) -> Result<()> {
         .map_err(|e| anyhow!("{e}"))
     })?;
     let mut incoming = net.incoming();
+    for (peer, addr) in node()?.as_ref().unwrap().contact_addrs()? {
+        if let Ok(a) = addr.parse() {
+            net.remember(&peer, a);
+        }
+    }
     *NET.lock().unwrap() = Some(net);
     rt().spawn(async move {
         use futures::StreamExt;
         while let Some((peer_id, stream)) = incoming.next().await {
             if let Some(peer) = relay_peer(&peer_id) {
-                spawn_session(stream, peer, false, "link".into());
+                let via = VIA
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.get(&peer).cloned());
+                spawn_session(stream, peer, false, via.unwrap_or_else(|| "link".into()));
             }
         }
     });

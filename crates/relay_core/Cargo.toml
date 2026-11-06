@@ -12,7 +12,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures = "0.3"
 hkdf = "0.12"
 hpke = { version = "0.12", default-features = false, features = ["x25519", "alloc"] }
-libp2p = { version = "0.57", features = ["tokio", "tcp", "noise", "yamux", "mdns", "macros", "ed25519", "ping"] }
+libp2p = { version = "0.57", features = ["tokio", "tcp", "noise", "yamux", "mdns", "macros", "ed25519", "ping", "identify"] }
 libp2p-stream = "0.5.0-alpha"
 prost = "0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }

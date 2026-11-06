@@ -7,7 +7,9 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `emit`, `node`, `now`, `peer`, `report`, `rt`, `sync_stream`
+// These functions are ignored because they are not marked as `pub`: `connected`, `emit`, `net`, `node`, `now`, `peer`, `report`, `rt`, `run_session`, `spawn_session`, `supervise`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionGuard`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
 /// New identity secret (hex). The app stores it in platform secure storage.
 String generateIdentity() =>
@@ -24,6 +26,21 @@ Future<NodeInfo> openNode({
 
 Future<void> addContact({required String contact, required String label}) =>
     RustLib.instance.api.crateApiNodeAddContact(contact: contact, label: label);
+
+Future<void> renameContact({required String peerId, required String label}) =>
+    RustLib.instance.api.crateApiNodeRenameContact(
+      peerId: peerId,
+      label: label,
+    );
+
+Future<void> removeContact({required String peerId}) =>
+    RustLib.instance.api.crateApiNodeRemoveContact(peerId: peerId);
+
+/// Our self-chosen name (any name, never a real ID); "" = none.
+Future<void> setName({required String name}) =>
+    RustLib.instance.api.crateApiNodeSetName(name: name);
+
+Future<String> myName() => RustLib.instance.api.crateApiNodeMyName();
 
 Future<List<ContactView>> contacts() =>
     RustLib.instance.api.crateApiNodeContacts();
@@ -53,18 +70,19 @@ Future<MediaView?> media({required String messageId}) =>
 /// Sync reports from both directions, for the UI.
 Stream<String> events() => RustLib.instance.api.crateApiNodeEvents();
 
-/// Dials `ip:port` and syncs.
+/// Dials `host:port` (Wi-Fi/LAN peer, or a Bluetooth loopback bridge). The
+/// session starts when libp2p reports the connection.
 Future<String> syncWith({required String target}) =>
     RustLib.instance.api.crateApiNodeSyncWith(target: target);
 
-/// Accepts peers on `0.0.0.0:port` in the background: hotspot/LAN peers and
-/// the Bluetooth RFCOMM adapter (which pipes to 127.0.0.1:port).
+/// Starts the libp2p network: listens on `port` (all interfaces; the
+/// Bluetooth adapters bridge to 127.0.0.1:port), discovers LAN/hotspot peers
+/// with mDNS, and runs a live sync session with every connected peer.
 Future<void> startServer({required int port}) =>
     RustLib.instance.api.crateApiNodeStartServer(port: port);
 
-/// Starts nearby discovery (UDP beacons on hotspot/LAN, see
-/// `relay_core::discovery`). Each new nearby node is added as an unverified
-/// contact and synced with; known ones are re-synced at most every 5 s.
+/// Nearby mode: peers met on any link are added as unverified contacts.
+/// (Discovery itself runs inside the network: mDNS on Wi-Fi, BLE via the app.)
 Future<void> startDiscovery({required int syncPort}) =>
     RustLib.instance.api.crateApiNodeStartDiscovery(syncPort: syncPort);
 

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::{AsyncRead, AsyncWrite, SinkExt, StreamExt};
 use unsigned_varint::codec::UviBytes;
 
-use crate::identity::{Bundle, Identity, PeerId};
+use crate::identity::{BUNDLE_LEN, Bundle, Identity, PeerId};
 
 /// Largest message on a link (an object chunk is 128 KiB + overhead).
 pub const MAX_MESSAGE: usize = 512 * 1024;
@@ -23,6 +23,27 @@ pub struct Link<S> {
     io: Framed<S, UviBytes<Bytes>>,
     /// The verified peer: libp2p-authenticated ID + its signed bundle.
     pub peer: Bundle,
+    /// Name the peer chose for itself (cleaned; may be empty). Bound to the
+    /// authenticated stream, but self-chosen: never proof of who they are.
+    pub peer_name: String,
+}
+
+/// Longest self-chosen name, in bytes.
+pub const MAX_NAME: usize = 32;
+
+/// Untrusted name -> printable, trimmed, at most `MAX_NAME` bytes.
+pub fn clean_name(raw: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+    {
+        if out.len() + c.len_utf8() > MAX_NAME {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
@@ -30,15 +51,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
     /// Ed25519 key as authenticated by the transport (libp2p PeerId); a bundle
     /// for any other key is rejected.
     pub async fn open(stream: S, me: &Identity, remote: PeerId) -> io::Result<Self> {
+        Self::open_named(stream, me, "", remote).await
+    }
+
+    /// Like `open`, also telling the peer our self-chosen `name`
+    /// (sent after the bundle in the same frame).
+    pub async fn open_named(
+        stream: S,
+        me: &Identity,
+        name: &str,
+        remote: PeerId,
+    ) -> io::Result<Self> {
         let mut codec = UviBytes::default();
         codec.set_max_len(MAX_MESSAGE);
         let mut io = Framed::new(stream, codec);
-        io.send(Bytes::copy_from_slice(&me.bundle().to_bytes()))
-            .await?;
+        let mut hello = me.bundle().to_bytes().to_vec();
+        hello.extend_from_slice(clean_name(name.as_bytes()).as_bytes());
+        io.send(Bytes::from(hello)).await?;
         let raw = io.next().await.ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "closed before bundle")
         })??;
-        let peer = Bundle::from_bytes(&raw)
+        let (b, name) = raw.split_at(BUNDLE_LEN.min(raw.len()));
+        let peer = Bundle::from_bytes(b)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid bundle"))?;
         if peer.id != remote {
             return Err(io::Error::new(
@@ -46,7 +80,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
                 "bundle does not match authenticated peer",
             ));
         }
-        Ok(Self { io, peer })
+        Ok(Self {
+            io,
+            peer,
+            peer_name: clean_name(name),
+        })
     }
 
     pub async fn send(&mut self, msg: &[u8]) -> io::Result<()> {
@@ -66,6 +104,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name(b"  Ann\n\x07 "), "Ann");
+        assert_eq!(clean_name(&[0xff, b'a']), "\u{fffd}a");
+        assert!(clean_name("é".repeat(40).as_bytes()).len() <= MAX_NAME);
+    }
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     #[tokio::test]

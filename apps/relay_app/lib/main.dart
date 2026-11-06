@@ -104,6 +104,7 @@ class _HomePageState extends State<HomePage> {
   relay.NodeInfo? _info;
   String? _error;
   List<relay.ContactView> _contacts = [];
+  String _name = '';
   final List<String> _log = [];
   final _target = TextEditingController();
   StreamSubscription<String>? _events;
@@ -122,7 +123,11 @@ class _HomePageState extends State<HomePage> {
         setState(() => _log.insert(0, line));
         _refresh();
       });
-      setState(() => _info = info);
+      final name = await relay.myName();
+      setState(() {
+        _info = info;
+        _name = name;
+      });
       await _refresh();
     } catch (e) {
       setState(() => _error = '$e');
@@ -189,6 +194,102 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<String?> _ask(String title, String initial, String hint) {
+    final c = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: c,
+          autofocus: true,
+          maxLength: 32,
+          decoration: InputDecoration(hintText: hint),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, c.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _editName() async {
+    final n = await _ask(
+      'Your name',
+      _name,
+      'Any name. Nearby people see it. Not your real name.',
+    );
+    if (n == null) return;
+    try {
+      await relay.setName(name: n);
+      final saved = await relay.myName();
+      setState(() => _name = saved);
+    } catch (e) {
+      _toast('$e');
+    }
+  }
+
+  Future<void> _contactMenu(relay.ContactView c) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.edit),
+              title: const Text('Rename'),
+              onTap: () => Navigator.pop(ctx, 'rename'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete),
+              title: const Text('Remove contact and chat'),
+              onTap: () => Navigator.pop(ctx, 'remove'),
+            ),
+          ],
+        ),
+      ),
+    );
+    try {
+      if (action == 'rename') {
+        final n = await _ask('Rename', c.label, 'Name');
+        if (n == null || n.isEmpty) return;
+        await relay.renameContact(peerId: c.peerId, label: n);
+      } else if (action == 'remove') {
+        if (!mounted) return;
+        final yes = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text('Remove ${c.label}?'),
+            content: const Text('Deletes the contact and your chat. Cannot be undone.'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Remove'),
+              ),
+            ],
+          ),
+        );
+        if (yes != true) return;
+        await relay.removeContact(peerId: c.peerId);
+      }
+      await _refresh();
+    } catch (e) {
+      _toast('$e');
+    }
+  }
+
   Future<void> _sync() async {
     final target = _target.text.trim();
     if (target.isEmpty) return;
@@ -218,6 +319,14 @@ class _HomePageState extends State<HomePage> {
           : ListView(
               padding: const EdgeInsets.all(16),
               children: [
+                Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.badge),
+                    title: Text(_name.isEmpty ? 'Set your name' : _name),
+                    subtitle: const Text('Shown to nearby people · tap to change'),
+                    onTap: _editName,
+                  ),
+                ),
                 Card(
                   child: ListTile(
                     title: const Text('My contact string'),
@@ -266,6 +375,7 @@ class _HomePageState extends State<HomePage> {
                       context,
                       MaterialPageRoute(builder: (_) => ChatPage(contact: c)),
                     ),
+                    onLongPress: () => _contactMenu(c),
                   ),
                 const SizedBox(height: 16),
                 Text('Activity', style: Theme.of(context).textTheme.titleMedium),

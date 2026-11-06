@@ -59,6 +59,18 @@ const MIGRATIONS: &[&str] = &[
     );",
     // v3: receipt for an incoming object, held until every chunk arrived.
     "ALTER TABLE objects ADD COLUMN receipt BLOB;",
+    // v4: chunks a carrier fetches and holds for a carried envelope. Deleting
+    // the envelope (delivered, expired, blocked, stop carrying) drops them.
+    "CREATE TABLE carried_chunks (envelope_id BLOB NOT NULL, chunk_id BLOB NOT NULL,
+        PRIMARY KEY (envelope_id, chunk_id));
+    CREATE INDEX carried_chunks_chunk ON carried_chunks(chunk_id);
+    CREATE TRIGGER envelopes_drop_carried AFTER DELETE ON envelopes WHEN old.mine = 0
+    BEGIN
+        DELETE FROM chunks WHERE id IN (SELECT chunk_id FROM carried_chunks WHERE envelope_id = old.id);
+        DELETE FROM carried_chunks WHERE envelope_id = old.id;
+    END;",
+    // v5: last LAN address each peer was seen at, redialed on start.
+    "CREATE TABLE peer_addrs (peer BLOB PRIMARY KEY, addr TEXT NOT NULL);",
 ];
 
 /// Opens (or creates) the database and runs pending migrations in one transaction.
