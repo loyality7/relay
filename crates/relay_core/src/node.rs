@@ -40,6 +40,24 @@ pub struct Limits {
     pub carry_total: u64,
     /// Clock skew tolerated between peers.
     pub skew: u64,
+    /// Free disk space Relay always leaves for the device itself.
+    pub disk_reserve: u64,
+}
+
+/// Longest lifetime we accept on an envelope (senders choose up to this).
+pub const MAX_TTL: u64 = 30 * 24 * 3600;
+
+/// Storage settings and use, for the settings screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageInfo {
+    /// Our own media (sent and received), bytes.
+    pub own_bytes: u64,
+    /// Held for others: envelopes + their media, bytes (counted against the limit).
+    pub carried_bytes: u64,
+    pub carried_count: u64,
+    pub carry_limit: u64,
+    pub keep_days: u32,
+    pub carrying: bool,
 }
 
 impl Default for Limits {
@@ -53,6 +71,7 @@ impl Default for Limits {
             carry_per_peer: 200 << 20,
             carry_total: 2 << 30,
             skew: 24 * 3600,
+            disk_reserve: 500 << 20,
         }
     }
 }
@@ -112,6 +131,8 @@ pub struct SyncStats {
     pub bad_chunks: usize,
     /// Live sessions: why the link ended ("" = peer closed cleanly).
     pub ended: String,
+    /// Media fetching paused: device storage is nearly full.
+    pub storage_full: bool,
 }
 
 /// Transfer state of an object (photo, video, file) attached to a message.
@@ -147,6 +168,8 @@ const MAX_ITEMS_PER_TURN: usize = 10_000;
 pub struct Node {
     me: Identity,
     db: Connection,
+    /// Database file (":memory:" in tests); its folder is checked for free space.
+    path: String,
     key: StorageKey,
     pub limits: Limits,
 }
@@ -167,12 +190,127 @@ struct Turn {
 impl Node {
     /// `path` is a SQLite file, or ":memory:" for tests.
     pub fn open(path: &str, me: Identity) -> Result<Self, Error> {
-        Ok(Self {
+        let mut n = Self {
             key: StorageKey::derive(&me),
             me,
             db: store::open(path)?,
+            path: path.to_string(),
             limits: Limits::default(),
+        };
+        if let Some(v) = n.setting("carry_limit")?.and_then(|v| v.parse().ok()) {
+            n.limits.carry_total = v;
+        }
+        if let Some(d) = n.setting("keep_days")?.and_then(|v| v.parse::<u64>().ok()) {
+            n.limits.ttl = d * 86400;
+        }
+        Ok(n)
+    }
+
+    fn setting(&self, key: &str) -> Result<Option<String>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// True if `need` bytes fit while leaving `disk_reserve` free. Unknown
+    /// free space (odd filesystem) does not block; inserts still fail cleanly.
+    fn disk_ok(&self, need: u64) -> bool {
+        let dir = std::path::Path::new(&self.path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        fs4::available_space(dir).map_or(true, |free| {
+            free >= need.saturating_add(self.limits.disk_reserve)
         })
+    }
+
+    /// How much we hold for others (bytes). Lowering it drops the oldest
+    /// carried items until under it. Separate from `set_keep_days` so two
+    /// quick changes in the UI never overwrite each other.
+    pub fn set_carry_limit(&mut self, carry_limit: u64) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('carry_limit', ?1)",
+            [carry_limit.to_string()],
+        )?;
+        self.limits.carry_total = carry_limit;
+        loop {
+            let (_, used) = self.carrying()?;
+            if used <= carry_limit {
+                return Ok(());
+            }
+            // Trigger envelopes_drop_carried removes its chunks too.
+            self.db.execute(
+                "DELETE FROM envelopes WHERE id = (SELECT id FROM envelopes WHERE mine = 0 ORDER BY rowid LIMIT 1)",
+                [],
+            )?;
+        }
+    }
+
+    /// How long we keep what we carry, and the lifetime of our own new
+    /// messages (1..30 days). Lowering it also shortens what we already carry.
+    pub fn set_keep_days(&mut self, keep_days: u32, now: u64) -> Result<(), Error> {
+        if !(1..=30).contains(&keep_days) {
+            return Err(Error::Invalid("keep days must be 1..30"));
+        }
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('keep_days', ?1)",
+            [keep_days.to_string()],
+        )?;
+        self.limits.ttl = keep_days as u64 * 86400;
+        self.db.execute(
+            "UPDATE envelopes SET expires_at = MIN(expires_at, ?1) WHERE mine = 0",
+            [(now + self.limits.ttl) as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn storage(&self) -> Result<StorageInfo, Error> {
+        let own_bytes: u64 = self.db.query_row(
+            "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM carried_chunks)",
+            [],
+            |r| r.get(0),
+        )?;
+        let (carried_count, carried_bytes) = self.carrying()?;
+        Ok(StorageInfo {
+            own_bytes,
+            carried_bytes,
+            carried_count,
+            carry_limit: self.limits.carry_total,
+            keep_days: (self.limits.ttl / 86400) as u32,
+            carrying: self.carry_enabled()?,
+        })
+    }
+
+    /// Deletes a message and its file. Incoming: frees the media (and stops
+    /// an unfinished download). Outgoing: also cancels sending if no one has
+    /// taken it yet; copies already handed to carriers or the recipient
+    /// cannot be recalled.
+    pub fn delete_message(&self, message_id: &[u8]) -> Result<(), Error> {
+        let mut ids: Vec<Vec<u8>> = Vec::new();
+        if let Some((m, _)) = self.manifest(message_id)? {
+            ids.extend(m.index.iter().cloned());
+            if let Ok(data) = object::data_ids(&m, self)? {
+                ids.extend(data.iter().map(|id| id.to_vec()));
+            }
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for id in &ids {
+            tx.execute(
+                "DELETE FROM chunks WHERE id = ?1 AND id NOT IN (SELECT chunk_id FROM carried_chunks)",
+                [id],
+            )?;
+        }
+        tx.execute("DELETE FROM objects WHERE message_id = ?1", [message_id])?;
+        tx.execute(
+            "DELETE FROM envelopes WHERE mine = 1 AND id = (SELECT envelope_id FROM messages WHERE id = ?1)",
+            [message_id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn identity(&self) -> &Identity {
@@ -389,7 +527,9 @@ impl Node {
         mime: &str,
         now: u64,
     ) -> Result<Vec<u8>, Error> {
-        // ponytail: no free-disk pre-check; inserts fail cleanly (rolled back) if the disk fills.
+        if !self.disk_ok(size) {
+            return Err(Error::Invalid("storage full"));
+        }
         let expires = (now + self.limits.ttl) as i64;
         let name = String::from_utf8_lossy(body);
         let tx = self.db.unchecked_transaction()?;
@@ -763,7 +903,12 @@ impl Node {
                 let mut items = std::mem::take(&mut t.replies);
                 // wants() first: it also marks finished objects complete and
                 // releases their held receipts, which outgoing() then sends.
-                let want = self.wants(&t.asked, MAX_WANT)?;
+                let want = if self.disk_ok(64 * object::CHUNK as u64) {
+                    self.wants(&t.asked, MAX_WANT)?
+                } else {
+                    t.stats.storage_full = true;
+                    Vec::new()
+                };
                 for (kind, id, item) in self.outgoing(&peer, &t.refused)? {
                     t.pending.push((kind, id));
                     items.push(item);
@@ -993,9 +1138,7 @@ impl Node {
             refuse!("malformed envelope");
         }
         let skew = self.limits.skew;
-        if env.expires_at.saturating_add(skew) < now
-            || env.expires_at > now + self.limits.ttl + skew
-        {
+        if env.expires_at.saturating_add(skew) < now || env.expires_at > now + MAX_TTL + skew {
             refuse!("expired or bad expiry");
         }
         self.db.execute(
@@ -1084,6 +1227,11 @@ impl Node {
         if per_peer + size > self.limits.carry_per_peer || total + size > self.limits.carry_total {
             refuse!("carry quota exceeded");
         }
+        if !self.disk_ok(size) {
+            refuse!("storage full");
+        }
+        // We keep it at most `keep days`, even if the sender allowed longer.
+        let local_expiry = env.expires_at.min(now + self.limits.ttl);
         let hops = env.hop_limit.min(self.limits.hop_limit);
         let mut stored = env.clone();
         stored.hop_limit = hops;
@@ -1091,7 +1239,7 @@ impl Node {
         tx.execute(
             "INSERT INTO envelopes (id, destination, data, hop_limit, expires_at, mine, from_peer, size)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-            params![env.id, env.destination, stored.encode_to_vec(), hops, env.expires_at, &from[..], size],
+            params![env.id, env.destination, stored.encode_to_vec(), hops, local_expiry, &from[..], size],
         )
         ?;
         tx.execute(

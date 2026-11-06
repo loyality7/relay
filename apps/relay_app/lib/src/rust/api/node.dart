@@ -62,6 +62,24 @@ Future<void> sendFile({
   mime: mime,
 );
 
+Future<StorageView> storage() => RustLib.instance.api.crateApiNodeStorage();
+
+/// Space for others' data (bytes); lowering it drops the oldest carried items.
+Future<void> setCarryLimit({required BigInt bytes}) =>
+    RustLib.instance.api.crateApiNodeSetCarryLimit(bytes: bytes);
+
+/// How long carried items and our unsent messages are kept (1..30 days).
+Future<void> setKeepDays({required int days}) =>
+    RustLib.instance.api.crateApiNodeSetKeepDays(days: days);
+
+/// "Carry for others" switch; off also deletes everything carried.
+Future<void> setCarrying({required bool on_}) =>
+    RustLib.instance.api.crateApiNodeSetCarrying(on_: on_);
+
+/// Deletes a message and its file (also cancels an unsent or unfinished transfer).
+Future<void> deleteMessage({required String messageId}) =>
+    RustLib.instance.api.crateApiNodeDeleteMessage(messageId: messageId);
+
 /// Transfer state of a message's attachment. When complete, decrypts it
 /// once into `<data_dir>/media/` (verified; temp file + rename) and returns the path.
 Future<MediaView?> media({required String messageId}) =>
@@ -215,4 +233,43 @@ class NodeInfo {
           runtimeType == other.runtimeType &&
           peerId == other.peerId &&
           contact == other.contact;
+}
+
+class StorageView {
+  final BigInt ownBytes;
+  final BigInt carriedBytes;
+  final BigInt carriedCount;
+  final BigInt carryLimit;
+  final int keepDays;
+  final bool carrying;
+
+  const StorageView({
+    required this.ownBytes,
+    required this.carriedBytes,
+    required this.carriedCount,
+    required this.carryLimit,
+    required this.keepDays,
+    required this.carrying,
+  });
+
+  @override
+  int get hashCode =>
+      ownBytes.hashCode ^
+      carriedBytes.hashCode ^
+      carriedCount.hashCode ^
+      carryLimit.hashCode ^
+      keepDays.hashCode ^
+      carrying.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is StorageView &&
+          runtimeType == other.runtimeType &&
+          ownBytes == other.ownBytes &&
+          carriedBytes == other.carriedBytes &&
+          carriedCount == other.carriedCount &&
+          carryLimit == other.carryLimit &&
+          keepDays == other.keepDays &&
+          carrying == other.carrying;
 }

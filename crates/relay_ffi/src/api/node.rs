@@ -234,6 +234,64 @@ pub fn send_file(peer_id: String, path: String, mime: String) -> Result<()> {
     Ok(())
 }
 
+pub struct StorageView {
+    pub own_bytes: u64,
+    pub carried_bytes: u64,
+    pub carried_count: u64,
+    pub carry_limit: u64,
+    pub keep_days: u32,
+    pub carrying: bool,
+}
+
+pub fn storage() -> Result<StorageView> {
+    let s = node()?.as_ref().unwrap().storage()?;
+    Ok(StorageView {
+        own_bytes: s.own_bytes,
+        carried_bytes: s.carried_bytes,
+        carried_count: s.carried_count,
+        carry_limit: s.carry_limit,
+        keep_days: s.keep_days,
+        carrying: s.carrying,
+    })
+}
+
+/// Space for others' data (bytes); lowering it drops the oldest carried items.
+pub fn set_carry_limit(bytes: u64) -> Result<()> {
+    node()?.as_mut().unwrap().set_carry_limit(bytes)?;
+    Ok(())
+}
+
+/// How long carried items and our unsent messages are kept (1..30 days).
+pub fn set_keep_days(days: u32) -> Result<()> {
+    node()?.as_mut().unwrap().set_keep_days(days, now())?;
+    Ok(())
+}
+
+/// "Carry for others" switch; off also deletes everything carried.
+pub fn set_carrying(on: bool) -> Result<()> {
+    node()?.as_ref().unwrap().set_carry(on)?;
+    Ok(())
+}
+
+/// Deletes a message and its file (also cancels an unsent or unfinished transfer).
+pub fn delete_message(message_id: String) -> Result<()> {
+    let id = from_hex(&message_id).context("bad message id")?;
+    node()?.as_ref().unwrap().delete_message(&id)?;
+    // Decrypted copy exported for viewing, if any.
+    let dir = std::path::Path::new(&*DATA_DIR.lock().unwrap()).join("media");
+    if let Ok(files) = std::fs::read_dir(&dir) {
+        for f in files.flatten() {
+            if f.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{message_id}."))
+            {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Transfer state of a message's attachment. When complete, decrypts it
 /// once into `<data_dir>/media/` (verified; temp file + rename) and returns the path.
 pub fn media(message_id: String) -> Result<Option<MediaView>> {
@@ -306,7 +364,7 @@ fn report(node: &Node, peer: &PeerId, s: &SyncStats) -> String {
         .flatten()
         .map_or_else(|| format!("stranger {}", &to_hex(peer)[..12]), |c| c.label);
     format!(
-        "synced with {name}: sent {}, new {}, carrying {}, receipts {}, refused {}/{}, chunks {}{}",
+        "synced with {name}: sent {}, new {}, carrying {}, receipts {}, refused {}/{}, chunks {}{}{}",
         s.sent,
         s.delivered,
         s.carried,
@@ -314,6 +372,11 @@ fn report(node: &Node, peer: &PeerId, s: &SyncStats) -> String {
         s.refused,
         s.refused_by_peer,
         s.chunks,
+        if s.storage_full {
+            ", storage full: media paused"
+        } else {
+            ""
+        },
         if s.ended.is_empty() {
             String::new()
         } else {

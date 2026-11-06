@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -26,10 +27,15 @@ Future<void> startBleDiscovery() async {
   _ble.setMethodCallHandler((call) async {
     if (call.method != 'beacon') return;
     final addr = call.arguments['addr'] as String;
-    final psm = await relay.bleShouldDial(beacon: call.arguments['beacon'] as Uint8List);
+    final psm = await relay.bleShouldDial(
+      beacon: call.arguments['beacon'] as Uint8List,
+    );
     if (psm == null) return;
     try {
-      final port = await _ble.invokeMethod<int>('dial', {'addr': addr, 'psm': psm});
+      final port = await _ble.invokeMethod<int>('dial', {
+        'addr': addr,
+        'psm': psm,
+      });
       await relay.syncWith(target: '127.0.0.1:$port');
     } catch (e) {
       debugPrint('ble $addr: $e');
@@ -268,7 +274,9 @@ class _HomePageState extends State<HomePage> {
           context: context,
           builder: (ctx) => AlertDialog(
             title: Text('Remove ${c.label}?'),
-            content: const Text('Deletes the contact and your chat. Cannot be undone.'),
+            content: const Text(
+              'Deletes the contact and your chat. Cannot be undone.',
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -304,7 +312,19 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final info = _info;
     return Scaffold(
-      appBar: AppBar(title: const Text('Relay')),
+      appBar: AppBar(
+        title: const Text('Relay'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.storage),
+            tooltip: 'Storage',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const StoragePage()),
+            ),
+          ),
+        ],
+      ),
       floatingActionButton: info == null
           ? null
           : FloatingActionButton.extended(
@@ -323,7 +343,9 @@ class _HomePageState extends State<HomePage> {
                   child: ListTile(
                     leading: const Icon(Icons.badge),
                     title: Text(_name.isEmpty ? 'Set your name' : _name),
-                    subtitle: const Text('Shown to nearby people · tap to change'),
+                    subtitle: const Text(
+                      'Shown to nearby people · tap to change',
+                    ),
                     onTap: _editName,
                   ),
                 ),
@@ -360,7 +382,10 @@ class _HomePageState extends State<HomePage> {
                   ],
                 ),
                 const SizedBox(height: 16),
-                Text('Contacts', style: Theme.of(context).textTheme.titleMedium),
+                Text(
+                  'Contacts',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
                 if (_contacts.isEmpty)
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
@@ -370,7 +395,9 @@ class _HomePageState extends State<HomePage> {
                   ListTile(
                     leading: const Icon(Icons.person),
                     title: Text(c.label),
-                    subtitle: Text('${c.peerId.substring(0, 16)}… · ${c.status}'),
+                    subtitle: Text(
+                      '${c.peerId.substring(0, 16)}… · ${c.status}',
+                    ),
                     onTap: () => Navigator.push(
                       context,
                       MaterialPageRoute(builder: (_) => ChatPage(contact: c)),
@@ -378,11 +405,17 @@ class _HomePageState extends State<HomePage> {
                     onLongPress: () => _contactMenu(c),
                   ),
                 const SizedBox(height: 16),
-                Text('Activity', style: Theme.of(context).textTheme.titleMedium),
+                Text(
+                  'Activity',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
                 for (final line in _log.take(20))
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Text(line, style: Theme.of(context).textTheme.bodySmall),
+                    child: Text(
+                      line,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                   ),
               ],
             ),
@@ -444,10 +477,48 @@ class _ChatPageState extends State<ChatPage> {
 
   static String _mime(String path) {
     final p = path.toLowerCase();
-    if (p.endsWith('.mp4') || p.endsWith('.mov') || p.endsWith('.3gp')) return 'video/mp4';
+    if (p.endsWith('.mp4') || p.endsWith('.mov') || p.endsWith('.3gp')) {
+      return 'video/mp4';
+    }
     if (p.endsWith('.png')) return 'image/png';
     if (p.endsWith('.webp')) return 'image/webp';
     return 'image/jpeg';
+  }
+
+  /// Delete a message and its file. Unsent: cancels it. Copies already
+  /// handed to a carrier or the recipient cannot be recalled.
+  Future<void> _delete(relay.MessageView m) async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete message?'),
+        content: Text(
+          m.outgoing && m.status == 'queued'
+              ? 'Not sent yet: it will be cancelled.'
+              : 'Removes it and its file from this phone. Copies others already have stay with them.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    try {
+      await relay.deleteMessage(messageId: m.id);
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
   }
 
   Future<void> _send() async {
@@ -481,26 +552,29 @@ class _ChatPageState extends State<ChatPage> {
                     alignment: m.outgoing
                         ? Alignment.centerRight
                         : Alignment.centerLeft,
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(vertical: 4),
-                      padding: const EdgeInsets.all(10),
-                      constraints: const BoxConstraints(maxWidth: 300),
-                      decoration: BoxDecoration(
-                        color: m.outgoing
-                            ? scheme.primaryContainer
-                            : scheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          MediaBubble(id: m.id, text: m.text),
-                          if (m.outgoing)
-                            Text(
-                              m.status,
-                              style: Theme.of(context).textTheme.labelSmall,
-                            ),
-                        ],
+                    child: GestureDetector(
+                      onLongPress: () => _delete(m),
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        padding: const EdgeInsets.all(10),
+                        constraints: const BoxConstraints(maxWidth: 300),
+                        decoration: BoxDecoration(
+                          color: m.outgoing
+                              ? scheme.primaryContainer
+                              : scheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            MediaBubble(id: m.id, text: m.text),
+                            if (m.outgoing)
+                              Text(
+                                m.status,
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -520,7 +594,9 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                   ),
                   IconButton(
-                      icon: const Icon(Icons.photo), onPressed: _sendMedia),
+                    icon: const Icon(Icons.photo),
+                    onPressed: _sendMedia,
+                  ),
                   IconButton(icon: const Icon(Icons.send), onPressed: _send),
                 ],
               ),
@@ -582,7 +658,11 @@ class _MediaBubbleState extends State<MediaBubble> {
     if (path != null) {
       return TextButton.icon(
         onPressed: () => OpenFilex.open(path, type: m.mime),
-        icon: Icon(m.mime.startsWith('video/') ? Icons.play_circle : Icons.insert_drive_file),
+        icon: Icon(
+          m.mime.startsWith('video/')
+              ? Icons.play_circle
+              : Icons.insert_drive_file,
+        ),
         label: Text('${m.name} (${(m.size.toInt() / 1024).ceil()} KB)'),
       );
     }
@@ -590,8 +670,8 @@ class _MediaBubbleState extends State<MediaBubble> {
     final state = path != null
         ? 'saved: $path'
         : m.total == 0
-            ? 'waiting for transfer'
-            : '${m.have}/${m.total} chunks';
+        ? 'waiting for transfer'
+        : '${m.have}/${m.total} chunks';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -603,6 +683,129 @@ class _MediaBubbleState extends State<MediaBubble> {
           ),
         Text(state, style: Theme.of(context).textTheme.labelSmall),
       ],
+    );
+  }
+}
+
+/// Storage: what Relay holds, for whom, how long; the "carry for others" switch.
+class StoragePage extends StatefulWidget {
+  const StoragePage({super.key});
+
+  @override
+  State<StoragePage> createState() => _StoragePageState();
+}
+
+class _StoragePageState extends State<StoragePage> {
+  relay.StorageView? _s;
+  static const _limitsMb = [50, 100, 200, 500, 1000, 2000, 5000];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final s = await relay.storage();
+    if (mounted) setState(() => _s = s);
+  }
+
+  Future<void> _do(Future<void> Function() f) async {
+    try {
+      await f();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
+    await _load();
+  }
+
+  static String _mb(BigInt b) {
+    final mb = b.toDouble() / (1 << 20);
+    return mb < 10 ? '${mb.toStringAsFixed(1)} MB' : '${mb.round()} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = _s;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Storage')),
+      body: s == null
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.photo_library),
+                  title: const Text('Your photos and videos'),
+                  trailing: Text(_mb(s.ownBytes)),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.local_shipping),
+                  title: const Text('Carrying for others'),
+                  subtitle: Text(
+                    '${s.carriedCount} items, encrypted (you cannot read them)',
+                  ),
+                  trailing: Text(
+                    '${_mb(s.carriedBytes)} / ${_mb(s.carryLimit)}',
+                  ),
+                ),
+                const Divider(),
+                SwitchListTile(
+                  title: const Text('Carry messages for others'),
+                  subtitle: const Text(
+                    'Helps messages reach people out of range. Off deletes everything carried.',
+                  ),
+                  value: s.carrying,
+                  onChanged: (v) => _do(() => relay.setCarrying(on_: v)),
+                ),
+                ListTile(
+                  title: const Text('Space for others'),
+                  trailing: DropdownButton<int>(
+                    value: _limitsMb.contains(s.carryLimit.toInt() >> 20)
+                        ? s.carryLimit.toInt() >> 20
+                        : null,
+                    hint: Text(_mb(s.carryLimit)),
+                    items: [
+                      for (final m in _limitsMb)
+                        DropdownMenuItem(
+                          value: m,
+                          child: Text(m >= 1000 ? '${m ~/ 1000} GB' : '$m MB'),
+                        ),
+                    ],
+                    onChanged: (m) => _do(
+                      () => relay.setCarryLimit(bytes: BigInt.from(m!) << 20),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('Keep for'),
+                  subtitle: const Text(
+                    'How long carried items and your unsent messages are kept',
+                  ),
+                  trailing: DropdownButton<int>(
+                    value: s.keepDays,
+                    items: [
+                      for (final d in const [1, 3, 7, 14, 30])
+                        DropdownMenuItem(value: d, child: Text('$d days')),
+                    ],
+                    onChanged: (d) => _do(
+                      () => relay.setKeepDays(days: d!),
+                    ),
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text(
+                    'Deleting removes data from this phone only. Copies already '
+                    'delivered or carried by others cannot be recalled. If every '
+                    'phone holding a file deletes it or goes away, it is gone.',
+                  ),
+                ),
+              ],
+            ),
     );
   }
 }
