@@ -33,6 +33,13 @@ jobs:
       run:
         working-directory: apps/relay_app
     steps:
+      # The APK build (Rust core for Android + Gradle) fills the runner's disk;
+      # drop preinstalled tools this job never uses (~20 GB). Android SDK stays.
+      - name: Free disk space
+        working-directory: /
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
