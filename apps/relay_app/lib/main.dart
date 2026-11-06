@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:open_filex/open_filex.dart';
@@ -458,9 +459,30 @@ class _ChatPageState extends State<ChatPage> {
 
   /// Pick a photo or video and send it encrypted; chunks move on next syncs.
   Future<void> _sendMedia() async {
-    final f = await ImagePicker().pickMedia();
-    if (f == null) return;
     try {
+      // Phones: system photo picker. Desktop: file dialog (image_picker's
+      // Windows plugin has no photo-or-video pick).
+      final f = Platform.isAndroid || Platform.isIOS
+          ? await ImagePicker().pickMedia()
+          : await openFile(
+              acceptedTypeGroups: const [
+                XTypeGroup(
+                  label: 'Photos and videos',
+                  extensions: [
+                    'jpg',
+                    'jpeg',
+                    'png',
+                    'webp',
+                    'gif',
+                    'heic',
+                    'mp4',
+                    'mov',
+                    '3gp',
+                  ],
+                ),
+              ],
+            );
+      if (f == null) return;
       await relay.sendFile(
         peerId: widget.contact.peerId,
         path: f.path,
@@ -791,9 +813,7 @@ class _StoragePageState extends State<StoragePage> {
                       for (final d in const [1, 3, 7, 14, 30])
                         DropdownMenuItem(value: d, child: Text('$d days')),
                     ],
-                    onChanged: (d) => _do(
-                      () => relay.setKeepDays(days: d!),
-                    ),
+                    onChanged: (d) => _do(() => relay.setKeepDays(days: d!)),
                   ),
                 ),
                 const Padding(
